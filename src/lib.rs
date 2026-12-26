@@ -99,6 +99,57 @@ fn build_poly_synth_voice(ctx: &mut GraphContext, sr: f32) {
 }
 
 // =============================================================================
+// Master FX Patch (Stereo Ping-Pong Delay + Soft Clipper)
+// =============================================================================
+
+fn build_master_fx(ctx: &mut GraphContext, sr: f32) {
+    let in_l = ctx.audio_in(0);
+    let in_r = ctx.audio_in(1);
+
+    // Master FX parameters (IDs 4 and 5, continuing after voice params 0..3)
+    let delay_mix = ctx.param(4);      // 0.0 .. 0.6
+    let delay_feedback = ctx.param(5); // 0.0 .. 0.85
+
+    // Allocate two 2-second circular memory tapes
+    let tape_len = (sr as usize * 2).next_power_of_two();
+    let tape_l = ctx.alloc_tape(tape_len, false);
+    let tape_r = ctx.alloc_tape(tape_len, false);
+
+    // Shared circular write pointer
+    let (write_ptr, w_write_ptr) = ctx.feedback();
+    let next_w = (write_ptr + 1.0).wrap(tape_len as f32);
+    w_write_ptr.set(next_w);
+
+    // Dotted-eighth / quarter stereo offset (375 ms Left, 500 ms Right)
+    let delay_samples_l = sr * 0.375;
+    let delay_samples_r = sr * 0.500;
+
+    let read_ptr_l = (next_w - ctx.c(delay_samples_l) + ctx.c(tape_len as f32)).wrap(tape_len as f32);
+    let read_ptr_r = (next_w - ctx.c(delay_samples_r) + ctx.c(tape_len as f32)).wrap(tape_len as f32);
+
+    let tap_l = ctx.tape_read_interp(tape_l, read_ptr_l);
+    let tap_r = ctx.tape_read_interp(tape_r, read_ptr_r);
+
+    // Gentle 1-pole tone damping inside the delay feedback loop
+    let (damp_l, w_damp_l) = ctx.feedback();
+    let (damp_r, w_damp_r) = ctx.feedback();
+    let filt_l = damp_l + ctx.c(0.35) * (tap_l - damp_l);
+    let filt_r = damp_r + ctx.c(0.35) * (tap_r - damp_r);
+    w_damp_l.set(filt_l);
+    w_damp_r.set(filt_r);
+
+    // Cross-feed Left -> Right and Right -> Left for ping-pong stereo width
+    ctx.tape_write(tape_l, next_w, in_l + filt_r * delay_feedback);
+    ctx.tape_write(tape_r, next_w, in_r + filt_l * delay_feedback);
+
+    // Wet/Dry mix + analog-style Tanh master safety limiter
+    let mix_l = (in_l + filt_l * delay_mix).tanh();
+    let mix_r = (in_r + filt_r * delay_mix).tanh();
+
+    ctx.out(mix_l, mix_r);
+}
+
+// =============================================================================
 // CLAP Parameters
 // =============================================================================
 
@@ -112,6 +163,10 @@ pub struct SynthParams {
     pub drive: FloatParam,
     #[id = "gain"]
     pub gain: FloatParam,
+    #[id = "dly_mix"]
+    pub delay_mix: FloatParam,
+    #[id = "dly_fb"]
+    pub delay_feedback: FloatParam,
 }
 
 impl Default for SynthParams {
@@ -148,6 +203,20 @@ impl Default for SynthParams {
                 FloatRange::Linear { min: 0.0, max: 0.5 },
             )
             .with_smoother(SmoothingStyle::Linear(20.0)),
+
+            delay_mix: FloatParam::new(
+                "Delay Mix",
+                0.25,
+                FloatRange::Linear { min: 0.0, max: 0.6 },
+            )
+            .with_smoother(SmoothingStyle::Linear(20.0)),
+
+            delay_feedback: FloatParam::new(
+                "Delay Feedback",
+                0.45,
+                FloatRange::Linear { min: 0.0, max: 0.85 },
+            )
+            .with_smoother(SmoothingStyle::Linear(20.0)),
         }
     }
 }
@@ -161,6 +230,10 @@ pub struct TuringSynth {
     graph: Option<engine::CompiledGraph>,
     voices: Vec<VoiceState>,
     next_voice_rr: usize,
+
+    // Global Master Effects Bus (runs once per sample after voice sum)
+    fx_graph: Option<engine::CompiledGraph>,
+    fx_state: Option<VoiceState>,
 }
 
 impl Default for TuringSynth {
@@ -170,6 +243,8 @@ impl Default for TuringSynth {
             graph: None,
             voices: Vec::new(),
             next_voice_rr: 0,
+            fx_graph: None,
+            fx_state: None,
         }
     }
 }
@@ -206,11 +281,21 @@ impl Plugin for TuringSynth {
         })
         .expect("Failed to compile TuringSynth DSP graph");
 
+        let fx_compiled = GraphBuilder::build(|ctx| {
+            build_master_fx(ctx, buffer_config.sample_rate);
+        })
+        .expect("Failed to compile master FX graph");
+
         // Pre-allocate all 16 voices on the main/init thread
         self.voices = (0..MAX_VOICES)
             .map(|_| VoiceState::new(&compiled))
             .collect();
         self.graph = Some(compiled);
+
+        // Pre-allocate master FX state (single instance)
+        self.fx_state = Some(VoiceState::new(&fx_compiled));
+        self.fx_graph = Some(fx_compiled);
+
         true
     }
 
@@ -219,7 +304,15 @@ impl Plugin for TuringSynth {
             v.active = false;
             v.gate = 0.0;
             v.delays.fill(0.0);
+            v.audio_in = [0.0; 2];
             for t in &mut v.tapes {
+                t.fill(0.0);
+            }
+        }
+        if let Some(fx) = &mut self.fx_state {
+            fx.delays.fill(0.0);
+            fx.audio_in = [0.0; 2];
+            for t in &mut fx.tapes {
                 t.fill(0.0);
             }
         }
@@ -286,10 +379,11 @@ impl Plugin for TuringSynth {
                 self.params.resonance.smoothed.next(),
                 self.params.drive.smoothed.next(),
                 self.params.gain.smoothed.next(),
+                self.params.delay_mix.smoothed.next(),
+                self.params.delay_feedback.smoothed.next(),
             ];
 
             // 3. Sum all active voices
-            // Split borrow: graph borrows self.graph immutably, voices borrows self.voices mutably
             let graph = self.graph.as_ref();
             let voices = &mut self.voices;
             let mut sum_l = 0.0;
@@ -315,13 +409,23 @@ impl Plugin for TuringSynth {
                 }
             }
 
-            // 4. Write stereo output to host
+            // 4. Run summed output through master FX bus
+            let (final_l, final_r) = if let (Some(fx_g), Some(fx_s)) =
+                (&self.fx_graph, &mut self.fx_state)
+            {
+                fx_s.audio_in = [sum_l, sum_r];
+                fx_g.tick_voice(fx_s, &param_vals)
+            } else {
+                (sum_l, sum_r)
+            };
+
+            // 5. Write stereo output to host
             let mut out_iter = channel_samples.into_iter();
             if let Some(l_out) = out_iter.next() {
-                *l_out = sum_l;
+                *l_out = final_l;
             }
             if let Some(r_out) = out_iter.next() {
-                *r_out = sum_r;
+                *r_out = final_r;
             }
         }
 

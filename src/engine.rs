@@ -94,6 +94,8 @@ pub enum OpCode {
 
     /// Stereo audio output sink
     Out { left: WireId, right: WireId },
+    /// Read host audio input channel onto a wire (for master FX bus)
+    AudioIn { channel: u8, out: WireId },
 }
 
 pub struct CompiledGraph {
@@ -111,6 +113,8 @@ pub struct VoiceState {
     pub gate: f32,
     pub velocity: f32,
     pub idle_samples: usize,
+    /// Host audio input for master FX bus (channel 0 = left, channel 1 = right)
+    pub audio_in: [f32; 2],
     pub wires: Vec<f32>,
     pub delays: Vec<f32>,
     pub tapes: Vec<Vec<f32>>,
@@ -132,6 +136,7 @@ impl VoiceState {
             gate: 0.0,
             velocity: 0.0,
             idle_samples: 0,
+            audio_in: [0.0; 2],
             wires: graph.initial_wires.clone(),
             delays: vec![0.0; graph.delay_count],
             tapes,
@@ -149,6 +154,7 @@ impl VoiceState {
 
         // Reset all z^-1 states (including oversampling filters) & memory tapes
         self.delays.fill(0.0);
+        self.audio_in = [0.0; 2];
         for tape in &mut self.tapes {
             tape.fill(0.0);
         }
@@ -288,6 +294,9 @@ impl CompiledGraph {
                     *out_l = state.wires[left as usize];
                     *out_r = state.wires[right as usize];
                 }
+                OpCode::AudioIn { channel, out } => {
+                    state.wires[out as usize] = state.audio_in[channel as usize];
+                }
             }
             pc += 1;
         }
@@ -425,6 +434,7 @@ pub enum NodeKind {
     NoteGate,
     NoteVel,
     ClapParam { id: u16 },
+    AudioIn { channel: u8 },
     Out { left: NodeId, right: NodeId },
 }
 
@@ -458,6 +468,9 @@ impl GraphContext {
     }
     pub fn param(&self, id: u16) -> Signal {
         GraphBuilder::with(|g| g.push(NodeKind::ClapParam { id }))
+    }
+    pub fn audio_in(&self, channel: u8) -> Signal {
+        GraphBuilder::with(|g| g.push(NodeKind::AudioIn { channel }))
     }
     pub fn feedback(&self) -> (Signal, FeedbackHandle) {
         GraphBuilder::with(|g| {
@@ -628,7 +641,8 @@ impl GraphBuilder {
             | NodeKind::NoteFreq
             | NodeKind::NoteGate
             | NodeKind::NoteVel
-            | NodeKind::ClapParam { .. } => Vec::new(),
+            | NodeKind::ClapParam { .. }
+            | NodeKind::AudioIn { .. } => Vec::new(),
             NodeKind::Add(a, b)
             | NodeKind::Sub(a, b)
             | NodeKind::Mul(a, b)
@@ -899,6 +913,9 @@ impl GraphBuilder {
                 NodeKind::NoteVel => ctx.ops.push(OpCode::NoteVel { out }),
                 NodeKind::ClapParam { id } => {
                     ctx.ops.push(OpCode::ClapParam { id: *id, out })
+                }
+                NodeKind::AudioIn { channel } => {
+                    ctx.ops.push(OpCode::AudioIn { channel: *channel, out })
                 }
                 NodeKind::Out { left, right } => ctx.ops.push(OpCode::Out {
                     left: ctx.wire(*left),
