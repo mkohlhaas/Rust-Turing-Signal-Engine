@@ -606,7 +606,7 @@ impl GraphContext {
     /// Cascades two 2nd-order biquads (Q = 0.5412 and Q = 1.3066).
     pub fn butterworth_4th_lp(&self, input: Signal, norm_freq: f32) -> Signal {
         let c1 = BiquadCoeffs::lowpass(norm_freq, 0.5411961);
-        let c2 = BiquadCoeffs::lowpass(norm_freq, 1.3065630);
+        let c2 = BiquadCoeffs::lowpass(norm_freq, 1.306563);
 
         let s1 = self.biquad_df2t(input, &c1);
         self.biquad_df2t(s1, &c2)
