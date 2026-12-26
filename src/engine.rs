@@ -51,24 +51,70 @@ impl BiquadCoeffs {
 #[repr(u8)]
 #[derive(Clone, Copy, Debug)]
 pub enum OpCode {
-    Add { a: WireId, b: WireId, out: WireId },
-    Sub { a: WireId, b: WireId, out: WireId },
-    Mul { a: WireId, b: WireId, out: WireId },
-    Div { a: WireId, b: WireId, out: WireId },
-    Gt { a: WireId, b: WireId, out: WireId },
-    Select { cond: WireId, a: WireId, b: WireId, out: WireId },
-    Floor { input: WireId, out: WireId },
-    Tanh { input: WireId, out: WireId },
+    Add {
+        a: WireId,
+        b: WireId,
+        out: WireId,
+    },
+    Sub {
+        a: WireId,
+        b: WireId,
+        out: WireId,
+    },
+    Mul {
+        a: WireId,
+        b: WireId,
+        out: WireId,
+    },
+    Div {
+        a: WireId,
+        b: WireId,
+        out: WireId,
+    },
+    Gt {
+        a: WireId,
+        b: WireId,
+        out: WireId,
+    },
+    Select {
+        cond: WireId,
+        a: WireId,
+        b: WireId,
+        out: WireId,
+    },
+    Floor {
+        input: WireId,
+        out: WireId,
+    },
+    Tanh {
+        input: WireId,
+        out: WireId,
+    },
 
     /// Reads z^-1 state register into a wire at the start of a sample tick
-    DelayRead { delay_idx: u16, out: WireId },
+    DelayRead {
+        delay_idx: u16,
+        out: WireId,
+    },
     /// Commits a wire into a z^-1 state register at the end of a sample tick
-    DelayWrite { delay_idx: u16, input: WireId },
+    DelayWrite {
+        delay_idx: u16,
+        input: WireId,
+    },
 
     /// Read from circular memory tape (branchless bitmask wrapping at runtime)
-    TapeRead { tape: TapeId, addr: WireId, out: WireId },
+    TapeRead {
+        tape: TapeId,
+        addr: WireId,
+        out: WireId,
+    },
     /// Write into circular memory tape; returns val passthrough on `out`
-    TapeWrite { tape: TapeId, addr: WireId, val: WireId, out: WireId },
+    TapeWrite {
+        tape: TapeId,
+        addr: WireId,
+        val: WireId,
+        out: WireId,
+    },
 
     /// Stateless oversampling loop primitive.
     /// Zero-stuffs `in_wire` into `sub_in_wire` for `factor` steps,
@@ -84,16 +130,33 @@ pub enum OpCode {
     },
 
     /// Read host-controlled per-voice pitch (Hz) onto a wire
-    NoteFreq { out: WireId },
+    NoteFreq {
+        out: WireId,
+    },
     /// Read host-controlled per-voice gate (0.0 or 1.0) onto a wire
-    NoteGate { out: WireId },
+    NoteGate {
+        out: WireId,
+    },
     /// Read host-controlled per-voice velocity (0.0..1.0) onto a wire
-    NoteVel { out: WireId },
+    NoteVel {
+        out: WireId,
+    },
     /// Read smoothed CLAP parameter value onto a wire
-    ClapParam { id: u16, out: WireId },
+    ClapParam {
+        id: u16,
+        out: WireId,
+    },
 
     /// Stereo audio output sink
-    Out { left: WireId, right: WireId },
+    Out {
+        left: WireId,
+        right: WireId,
+    },
+    /// Read host audio input channel onto a wire (for master FX bus)
+    AudioIn {
+        channel: u8,
+        out: WireId,
+    },
 }
 
 pub struct CompiledGraph {
@@ -111,6 +174,8 @@ pub struct VoiceState {
     pub gate: f32,
     pub velocity: f32,
     pub idle_samples: usize,
+    /// Host audio input for master FX bus (channel 0 = left, channel 1 = right)
+    pub audio_in: [f32; 2],
     pub wires: Vec<f32>,
     pub delays: Vec<f32>,
     pub tapes: Vec<Vec<f32>>,
@@ -118,11 +183,7 @@ pub struct VoiceState {
 
 impl VoiceState {
     pub fn new(graph: &CompiledGraph) -> Self {
-        let tapes = graph
-            .tapes
-            .iter()
-            .map(|spec| vec![0.0; spec.len])
-            .collect();
+        let tapes = graph.tapes.iter().map(|spec| vec![0.0; spec.len]).collect();
 
         Self {
             active: false,
@@ -132,6 +193,7 @@ impl VoiceState {
             gate: 0.0,
             velocity: 0.0,
             idle_samples: 0,
+            audio_in: [0.0; 2],
             wires: graph.initial_wires.clone(),
             delays: vec![0.0; graph.delay_count],
             tapes,
@@ -149,6 +211,7 @@ impl VoiceState {
 
         // Reset all z^-1 states (including oversampling filters) & memory tapes
         self.delays.fill(0.0);
+        self.audio_in = [0.0; 2];
         for tape in &mut self.tapes {
             tape.fill(0.0);
         }
@@ -184,16 +247,13 @@ impl CompiledGraph {
         while pc < end {
             match self.ops[pc] {
                 OpCode::Add { a, b, out } => {
-                    state.wires[out as usize] =
-                        state.wires[a as usize] + state.wires[b as usize];
+                    state.wires[out as usize] = state.wires[a as usize] + state.wires[b as usize];
                 }
                 OpCode::Sub { a, b, out } => {
-                    state.wires[out as usize] =
-                        state.wires[a as usize] - state.wires[b as usize];
+                    state.wires[out as usize] = state.wires[a as usize] - state.wires[b as usize];
                 }
                 OpCode::Mul { a, b, out } => {
-                    state.wires[out as usize] =
-                        state.wires[a as usize] * state.wires[b as usize];
+                    state.wires[out as usize] = state.wires[a as usize] * state.wires[b as usize];
                 }
                 OpCode::Div { a, b, out } => {
                     let denom = state.wires[b as usize];
@@ -204,20 +264,19 @@ impl CompiledGraph {
                     };
                 }
                 OpCode::Gt { a, b, out } => {
-                    state.wires[out as usize] =
-                        if state.wires[a as usize] > state.wires[b as usize] {
-                            1.0
-                        } else {
-                            0.0
-                        };
+                    state.wires[out as usize] = if state.wires[a as usize] > state.wires[b as usize]
+                    {
+                        1.0
+                    } else {
+                        0.0
+                    };
                 }
                 OpCode::Select { cond, a, b, out } => {
-                    state.wires[out as usize] =
-                        if state.wires[cond as usize] > 0.0 {
-                            state.wires[a as usize]
-                        } else {
-                            state.wires[b as usize]
-                        };
+                    state.wires[out as usize] = if state.wires[cond as usize] > 0.0 {
+                        state.wires[a as usize]
+                    } else {
+                        state.wires[b as usize]
+                    };
                 }
                 OpCode::Floor { input, out } => {
                     state.wires[out as usize] = state.wires[input as usize].floor();
@@ -237,7 +296,12 @@ impl CompiledGraph {
                     let idx = (state.wires[addr as usize] as isize as usize) & (buf.len() - 1);
                     state.wires[out as usize] = buf[idx];
                 }
-                OpCode::TapeWrite { tape, addr, val, out } => {
+                OpCode::TapeWrite {
+                    tape,
+                    addr,
+                    val,
+                    out,
+                } => {
                     let buf = &mut state.tapes[tape as usize];
                     let idx = (state.wires[addr as usize] as isize as usize) & (buf.len() - 1);
                     let v = state.wires[val as usize] + 1e-24 - 1e-24;
@@ -271,8 +335,7 @@ impl CompiledGraph {
                         );
                         // On the final step, capture the downsampled output.
                         if step == factor - 1 {
-                            state.wires[out_wire as usize] =
-                                state.wires[sub_out_wire as usize];
+                            state.wires[out_wire as usize] = state.wires[sub_out_wire as usize];
                         }
                     }
                     pc = end_op as usize;
@@ -287,6 +350,9 @@ impl CompiledGraph {
                 OpCode::Out { left, right } => {
                     *out_l = state.wires[left as usize];
                     *out_r = state.wires[right as usize];
+                }
+                OpCode::AudioIn { channel, out } => {
+                    state.wires[out as usize] = state.audio_in[channel as usize];
                 }
             }
             pc += 1;
@@ -404,13 +470,26 @@ pub enum NodeKind {
     Mul(NodeId, NodeId),
     Div(NodeId, NodeId),
     Gt(NodeId, NodeId),
-    Select { cond: NodeId, a: NodeId, b: NodeId },
+    Select {
+        cond: NodeId,
+        a: NodeId,
+        b: NodeId,
+    },
     Floor(NodeId),
     Tanh(NodeId),
     /// z^-1 state register. `input` is filled by FeedbackHandle::set().
-    Delay1 { input: Option<NodeId> },
-    TapeRead { tape: TapeId, addr: NodeId },
-    TapeWrite { tape: TapeId, addr: NodeId, val: NodeId },
+    Delay1 {
+        input: Option<NodeId>,
+    },
+    TapeRead {
+        tape: TapeId,
+        addr: NodeId,
+    },
+    TapeWrite {
+        tape: TapeId,
+        addr: NodeId,
+        val: NodeId,
+    },
     /// Placeholder wire inside an Oversample block representing the
     /// zero-stuffed input signal. Populated by OpCode::Oversample at runtime.
     SubgraphInput,
@@ -424,8 +503,16 @@ pub enum NodeKind {
     NoteFreq,
     NoteGate,
     NoteVel,
-    ClapParam { id: u16 },
-    Out { left: NodeId, right: NodeId },
+    ClapParam {
+        id: u16,
+    },
+    AudioIn {
+        channel: u8,
+    },
+    Out {
+        left: NodeId,
+        right: NodeId,
+    },
 }
 
 #[derive(Default)]
@@ -458,6 +545,9 @@ impl GraphContext {
     }
     pub fn param(&self, id: u16) -> Signal {
         GraphBuilder::with(|g| g.push(NodeKind::ClapParam { id }))
+    }
+    pub fn audio_in(&self, channel: u8) -> Signal {
+        GraphBuilder::with(|g| g.push(NodeKind::AudioIn { channel }))
     }
     pub fn feedback(&self) -> (Signal, FeedbackHandle) {
         GraphBuilder::with(|g| {
@@ -628,7 +718,8 @@ impl GraphBuilder {
             | NodeKind::NoteFreq
             | NodeKind::NoteGate
             | NodeKind::NoteVel
-            | NodeKind::ClapParam { .. } => Vec::new(),
+            | NodeKind::ClapParam { .. }
+            | NodeKind::AudioIn { .. } => Vec::new(),
             NodeKind::Add(a, b)
             | NodeKind::Sub(a, b)
             | NodeKind::Mul(a, b)
@@ -763,7 +854,12 @@ impl GraphBuilder {
                 let mut visited = vec![false; self.nodes.len()];
                 let mut external_deps = Vec::new();
                 for &inner_id in inner_nodes {
-                    self.collect_external_deps(inner_id, &inner_set, &mut visited, &mut external_deps);
+                    self.collect_external_deps(
+                        inner_id,
+                        &inner_set,
+                        &mut visited,
+                        &mut external_deps,
+                    );
                 }
                 for &dep in &external_deps {
                     add_edge(dep, to_local);
@@ -841,9 +937,7 @@ impl GraphBuilder {
             }
             let out = ctx.wire(nid);
             match &self.nodes[nid] {
-                NodeKind::Const(_)
-                | NodeKind::Delay1 { .. }
-                | NodeKind::SubgraphInput => {}
+                NodeKind::Const(_) | NodeKind::Delay1 { .. } | NodeKind::SubgraphInput => {}
                 NodeKind::Add(a, b) => ctx.ops.push(OpCode::Add {
                     a: ctx.wire(*a),
                     b: ctx.wire(*b),
@@ -897,9 +991,11 @@ impl GraphBuilder {
                 NodeKind::NoteFreq => ctx.ops.push(OpCode::NoteFreq { out }),
                 NodeKind::NoteGate => ctx.ops.push(OpCode::NoteGate { out }),
                 NodeKind::NoteVel => ctx.ops.push(OpCode::NoteVel { out }),
-                NodeKind::ClapParam { id } => {
-                    ctx.ops.push(OpCode::ClapParam { id: *id, out })
-                }
+                NodeKind::ClapParam { id } => ctx.ops.push(OpCode::ClapParam { id: *id, out }),
+                NodeKind::AudioIn { channel } => ctx.ops.push(OpCode::AudioIn {
+                    channel: *channel,
+                    out,
+                }),
                 NodeKind::Out { left, right } => ctx.ops.push(OpCode::Out {
                     left: ctx.wire(*left),
                     right: ctx.wire(*right),
@@ -916,10 +1012,7 @@ impl GraphBuilder {
 
                     // Reserve placeholder slot for the Oversample header
                     let header_pc = ctx.ops.len();
-                    ctx.ops.push(OpCode::Tanh {
-                        input: 0,
-                        out: 0,
-                    }); // Placeholder
+                    ctx.ops.push(OpCode::Tanh { input: 0, out: 0 }); // Placeholder
 
                     let start_op = ctx.ops.len() as u16;
                     // Compile inner scope — this allocates wires for sub_in_node,
@@ -975,7 +1068,6 @@ impl CompileCtx {
     }
 
     fn wire(&self, node: NodeId) -> WireId {
-        self.wire_map[node]
-            .unwrap_or_else(|| panic!("Unassigned wire for node {node}"))
+        self.wire_map[node].unwrap_or_else(|| panic!("Unassigned wire for node {node}"))
     }
 }
