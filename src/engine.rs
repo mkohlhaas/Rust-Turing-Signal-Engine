@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ops::{Add, Div, Mul, Sub};
 
 pub type NodeId = usize;
@@ -12,6 +12,42 @@ pub struct TapeSpec {
     pub shared: bool,
 }
 
+/// Coefficients for a 2nd-order biquad filter (Transposed Direct Form II).
+/// Computed at compile time on the main thread; not stored in VoiceState.
+#[derive(Clone, Copy, Debug)]
+pub struct BiquadCoeffs {
+    pub b0: f32,
+    pub b1: f32,
+    pub b2: f32,
+    pub a1: f32,
+    pub a2: f32,
+}
+
+impl BiquadCoeffs {
+    pub fn lowpass(norm_freq: f32, q: f32) -> Self {
+        let omega = 2.0 * std::f32::consts::PI * norm_freq;
+        let sin_w = omega.sin();
+        let cos_w = omega.cos();
+        let alpha = sin_w / (2.0 * q);
+
+        let b0 = (1.0 - cos_w) * 0.5;
+        let b1 = 1.0 - cos_w;
+        let b2 = (1.0 - cos_w) * 0.5;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w;
+        let a2 = 1.0 - alpha;
+
+        let inv_a0 = 1.0 / a0;
+        Self {
+            b0: b0 * inv_a0,
+            b1: b1 * inv_a0,
+            b2: b2 * inv_a0,
+            a1: a1 * inv_a0,
+            a2: a2 * inv_a0,
+        }
+    }
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug)]
 pub enum OpCode {
@@ -22,6 +58,7 @@ pub enum OpCode {
     Gt { a: WireId, b: WireId, out: WireId },
     Select { cond: WireId, a: WireId, b: WireId, out: WireId },
     Floor { input: WireId, out: WireId },
+    Tanh { input: WireId, out: WireId },
 
     /// Reads z^-1 state register into a wire at the start of a sample tick
     DelayRead { delay_idx: u16, out: WireId },
@@ -32,6 +69,19 @@ pub enum OpCode {
     TapeRead { tape: TapeId, addr: WireId, out: WireId },
     /// Write into circular memory tape; returns val passthrough on `out`
     TapeWrite { tape: TapeId, addr: WireId, val: WireId, out: WireId },
+
+    /// Stateless oversampling loop primitive.
+    /// Zero-stuffs `in_wire` into `sub_in_wire` for `factor` steps,
+    /// executes `ops[start_op..end_op]`, then copies `sub_out_wire` to `out_wire`.
+    Oversample {
+        factor: u8,
+        start_op: u16,
+        end_op: u16,
+        in_wire: WireId,
+        sub_in_wire: WireId,
+        sub_out_wire: WireId,
+        out_wire: WireId,
+    },
 
     /// Read host-controlled per-voice pitch (Hz) onto a wire
     NoteFreq { out: WireId },
@@ -80,9 +130,21 @@ impl CompiledGraph {
     pub fn tick_voice(&self, state: &mut VoiceState) -> (f32, f32) {
         let mut out_l = 0.0;
         let mut out_r = 0.0;
+        self.run_op_slice(0, self.ops.len(), state, &mut out_l, &mut out_r);
+        (out_l, out_r)
+    }
 
-        for &op in &self.ops {
-            match op {
+    fn run_op_slice(
+        &self,
+        start: usize,
+        end: usize,
+        state: &mut VoiceState,
+        out_l: &mut f32,
+        out_r: &mut f32,
+    ) {
+        let mut pc = start;
+        while pc < end {
+            match self.ops[pc] {
                 OpCode::Add { a, b, out } => {
                     state.wires[out as usize] =
                         state.wires[a as usize] + state.wires[b as usize];
@@ -122,6 +184,9 @@ impl CompiledGraph {
                 OpCode::Floor { input, out } => {
                     state.wires[out as usize] = state.wires[input as usize].floor();
                 }
+                OpCode::Tanh { input, out } => {
+                    state.wires[out as usize] = state.wires[input as usize].tanh();
+                }
                 OpCode::DelayRead { delay_idx, out } => {
                     state.wires[out as usize] = state.delays[delay_idx as usize];
                 }
@@ -131,7 +196,6 @@ impl CompiledGraph {
                 }
                 OpCode::TapeRead { tape, addr, out } => {
                     let buf = &state.tapes[tape as usize];
-                    // Power-of-two length guaranteed by compiler -> bitmask wrap
                     let idx = (state.wires[addr as usize] as isize as usize) & (buf.len() - 1);
                     state.wires[out as usize] = buf[idx];
                 }
@@ -142,16 +206,48 @@ impl CompiledGraph {
                     buf[idx] = v;
                     state.wires[out as usize] = v;
                 }
+                OpCode::Oversample {
+                    factor,
+                    start_op,
+                    end_op,
+                    in_wire,
+                    sub_in_wire,
+                    sub_out_wire,
+                    out_wire,
+                } => {
+                    let x_1x = state.wires[in_wire as usize];
+                    for step in 0..factor {
+                        // Zero-stuffing: on step 0, inject input * factor; on other steps, inject 0.
+                        state.wires[sub_in_wire as usize] = if step == 0 {
+                            x_1x * (factor as f32)
+                        } else {
+                            0.0
+                        };
+                        self.run_op_slice(
+                            start_op as usize,
+                            end_op as usize,
+                            state,
+                            out_l,
+                            out_r,
+                        );
+                        // On the final step, capture the downsampled output.
+                        if step == factor - 1 {
+                            state.wires[out_wire as usize] =
+                                state.wires[sub_out_wire as usize];
+                        }
+                    }
+                    pc = end_op as usize;
+                    continue;
+                }
                 OpCode::NoteFreq { out } => state.wires[out as usize] = state.pitch_hz,
                 OpCode::NoteGate { out } => state.wires[out as usize] = state.gate,
                 OpCode::Out { left, right } => {
-                    out_l = state.wires[left as usize];
-                    out_r = state.wires[right as usize];
+                    *out_l = state.wires[left as usize];
+                    *out_r = state.wires[right as usize];
                 }
             }
+            pc += 1;
         }
-
-        (out_l, out_r)
     }
 }
 
@@ -212,6 +308,11 @@ impl Signal {
         GraphBuilder::with(|g| g.push(NodeKind::Floor(self.0)))
     }
 
+    /// Tanh saturation
+    pub fn tanh(self) -> Signal {
+        GraphBuilder::with(|g| g.push(NodeKind::Tanh(self.0)))
+    }
+
     /// Wrap signal into [0.0, max) using x - floor(x/max)*max
     pub fn wrap(self, max: f32) -> Signal {
         let inv_max = 1.0 / max;
@@ -262,10 +363,21 @@ pub enum NodeKind {
     Gt(NodeId, NodeId),
     Select { cond: NodeId, a: NodeId, b: NodeId },
     Floor(NodeId),
+    Tanh(NodeId),
     /// z^-1 state register. `input` is filled by FeedbackHandle::set().
     Delay1 { input: Option<NodeId> },
     TapeRead { tape: TapeId, addr: NodeId },
     TapeWrite { tape: TapeId, addr: NodeId, val: NodeId },
+    /// Placeholder wire inside an Oversample block representing the
+    /// zero-stuffed input signal. Populated by OpCode::Oversample at runtime.
+    SubgraphInput,
+    Oversample {
+        factor: u8,
+        input: NodeId,
+        sub_in_node: NodeId,
+        sub_out_node: NodeId,
+        inner_nodes: Vec<NodeId>,
+    },
     NoteFreq,
     NoteGate,
     Out { left: NodeId, right: NodeId },
@@ -275,6 +387,9 @@ pub enum NodeKind {
 pub struct GraphBuilder {
     nodes: Vec<NodeKind>,
     tapes: Vec<TapeSpec>,
+    /// Stack of active Oversample scopes. Top = innermost active scope.
+    /// Each entry records the NodeIds created inside that scope.
+    scope_stack: Vec<Vec<NodeId>>,
 }
 
 thread_local! {
@@ -333,6 +448,72 @@ impl GraphContext {
         let s1 = self.tape_read(tape, idx1);
         s0 + frac * (s1 - s0)
     }
+
+    /// Transposed Direct Form II Biquad built entirely from eDSL primitives.
+    /// Uses two Delay1 registers (z1, z2) for filter state.
+    pub fn biquad_df2t(&self, input: Signal, c: &BiquadCoeffs) -> Signal {
+        let (z1, w_z1) = self.feedback();
+        let (z2, w_z2) = self.feedback();
+
+        let y = input * c.b0 + z1;
+        w_z1.set(input * c.b1 - y * c.a1 + z2);
+        w_z2.set(input * c.b2 - y * c.a2);
+        y
+    }
+
+    /// 4th-order Butterworth lowpass filter (24 dB/oct) in pure eDSL.
+    /// Cascades two 2nd-order biquads (Q = 0.5412 and Q = 1.3066).
+    pub fn butterworth_4th_lp(&self, input: Signal, norm_freq: f32) -> Signal {
+        let c1 = BiquadCoeffs::lowpass(norm_freq, 0.5411961);
+        let c2 = BiquadCoeffs::lowpass(norm_freq, 1.3065630);
+
+        let s1 = self.biquad_df2t(input, &c1);
+        self.biquad_df2t(s1, &c2)
+    }
+
+    /// Oversamples closure `f` by `factor`x using pure eDSL anti-aliasing filters.
+    /// No dedicated filter state is stored in VoiceState — all filter memory
+    /// lives in standard Delay1 registers.
+    pub fn oversample<F>(&mut self, factor: u8, input: Signal, f: F) -> Signal
+    where
+        F: FnOnce(&mut GraphContext, Signal) -> Signal,
+    {
+        if factor <= 1 {
+            return f(self, input);
+        }
+
+        GraphBuilder::with(|g| g.scope_stack.push(Vec::new()));
+
+        // Raw zero-stuffed wire populated by OpCode::Oversample at runtime
+        let raw_sub_in = GraphBuilder::with(|g| g.push(NodeKind::SubgraphInput));
+
+        // Anti-imaging upsampling filter (pure eDSL Delay1 + Mul + Add)
+        let norm_freq = 0.21 / (factor as f32);
+        let upsampled_in = self.butterworth_4th_lp(raw_sub_in, norm_freq);
+
+        // User's oversampled DSP closure
+        let user_out = f(self, upsampled_in);
+
+        // Anti-aliasing downsampling filter (pure eDSL Delay1 + Mul + Add)
+        let downsampled_out = self.butterworth_4th_lp(user_out, norm_freq);
+
+        let inner_nodes = GraphBuilder::with(|g| {
+            g.scope_stack
+                .pop()
+                .expect("Mismatched oversample scope stack")
+        });
+
+        GraphBuilder::with(|g| {
+            g.push(NodeKind::Oversample {
+                factor,
+                input: input.0,
+                sub_in_node: raw_sub_in.0,
+                sub_out_node: downsampled_out.0,
+                inner_nodes,
+            })
+        })
+    }
+
     pub fn out(&self, left: Signal, right: Signal) {
         GraphBuilder::with(|g| {
             g.push(NodeKind::Out {
@@ -363,19 +544,50 @@ impl GraphBuilder {
     fn push(&mut self, kind: NodeKind) -> Signal {
         let id = self.nodes.len();
         self.nodes.push(kind);
+        // Record this node ID in the current innermost scope, if any
+        if let Some(current_scope) = self.scope_stack.last_mut() {
+            current_scope.push(id);
+        }
         Signal(id)
     }
 
     fn constant(&mut self, val: f32) -> Signal {
-        // Deduplicate identical constants (by bit pattern)
-        for (i, node) in self.nodes.iter().enumerate() {
-            if let NodeKind::Const(existing) = node {
+        // Only deduplicate constants within the current scope
+        let search_range: Vec<NodeId> = if let Some(scope) = self.scope_stack.last() {
+            scope.clone()
+        } else {
+            (0..self.nodes.len()).collect()
+        };
+        for i in search_range {
+            if let NodeKind::Const(existing) = self.nodes[i] {
                 if existing.to_bits() == val.to_bits() {
                     return Signal(i);
                 }
             }
         }
         self.push(NodeKind::Const(val))
+    }
+
+    /// Returns the data-input node IDs for a given NodeKind.
+    fn node_inputs(node: &NodeKind) -> Vec<NodeId> {
+        match node {
+            NodeKind::Const(_)
+            | NodeKind::NoteFreq
+            | NodeKind::NoteGate
+            | NodeKind::SubgraphInput
+            | NodeKind::Delay1 { .. } => Vec::new(),
+            NodeKind::Add(a, b)
+            | NodeKind::Sub(a, b)
+            | NodeKind::Mul(a, b)
+            | NodeKind::Div(a, b)
+            | NodeKind::Gt(a, b) => vec![*a, *b],
+            NodeKind::Select { cond, a, b } => vec![*cond, *a, *b],
+            NodeKind::Floor(x) | NodeKind::Tanh(x) => vec![*x],
+            NodeKind::TapeRead { addr, .. } => vec![*addr],
+            NodeKind::TapeWrite { addr, val, .. } => vec![*addr, *val],
+            NodeKind::Oversample { input, .. } => vec![*input],
+            NodeKind::Out { left, right } => vec![*left, *right],
+        }
     }
 
     /// Returns true if `target` transitively depends on `source` via data edges.
@@ -390,88 +602,143 @@ impl GraphBuilder {
                 continue;
             }
             visited[curr] = true;
-            match &self.nodes[curr] {
-                NodeKind::Add(a, b) | NodeKind::Sub(a, b)
-                | NodeKind::Mul(a, b) | NodeKind::Div(a, b)
-                | NodeKind::Gt(a, b) => stack.extend([*a, *b]),
-                NodeKind::Select { cond, a, b } => stack.extend([*cond, *a, *b]),
-                NodeKind::Floor(x) => stack.push(*x),
-                NodeKind::TapeRead { addr, .. } => stack.push(*addr),
-                NodeKind::TapeWrite { addr, val, .. } => stack.extend([*addr, *val]),
-                NodeKind::Out { left, right } => stack.extend([*left, *right]),
-                NodeKind::Delay1 { .. }
-                | NodeKind::Const(_)
-                | NodeKind::NoteFreq
-                | NodeKind::NoteGate => {}
+            for &inp in &Self::node_inputs(&self.nodes[curr]) {
+                stack.push(inp);
             }
         }
         false
     }
 
-    fn compile(self) -> Result<CompiledGraph, String> {
-        let n = self.nodes.len();
-        let mut adj: Vec<Vec<NodeId>> = vec![Vec::new(); n];
-        let mut in_degree = vec![0usize; n];
+    /// Collect all external (non-inner) node IDs that `start` transitively depends on.
+    /// Used to ensure Oversample blocks run after all their outer-scope dependencies.
+    fn collect_external_deps(
+        &self,
+        start: NodeId,
+        inner_set: &HashSet<NodeId>,
+        visited: &mut [bool],
+        deps: &mut Vec<NodeId>,
+    ) {
+        if visited[start] {
+            return;
+        }
+        visited[start] = true;
 
-        let mut add_edge = |from: NodeId, to: NodeId| {
-            adj[from].push(to);
-            in_degree[to] += 1;
+        if inner_set.contains(&start) {
+            // Walk into inner node's inputs
+            for &inp in &Self::node_inputs(&self.nodes[start]) {
+                self.collect_external_deps(inp, inner_set, visited, deps);
+            }
+        } else {
+            // External dependency found
+            deps.push(start);
+        }
+    }
+
+    fn compile(self) -> Result<CompiledGraph, String> {
+        let total = self.nodes.len();
+        let all_nodes: Vec<NodeId> = (0..total).collect();
+
+        let mut ctx = CompileCtx {
+            wire_map: vec![None; total],
+            initial_wires: Vec::with_capacity(total),
+            next_delay: 0,
+            ops: Vec::with_capacity(total + 16),
         };
 
-        let mut tape_reads: Vec<(TapeId, NodeId)> = Vec::new();
-        let mut tape_writes: Vec<(TapeId, NodeId)> = Vec::new();
+        self.compile_scope(&all_nodes, None, &mut ctx)?;
 
-        // 1. Build DAG dependency edges.
-        //    Delay1 inputs are IGNORED here — that breaks feedback cycles.
-        for (to, node) in self.nodes.iter().enumerate() {
-            match node {
-                NodeKind::Const(_)
-                | NodeKind::NoteFreq
-                | NodeKind::NoteGate
-                | NodeKind::Delay1 { .. } => {}
-                NodeKind::Add(a, b)
-                | NodeKind::Sub(a, b)
-                | NodeKind::Mul(a, b)
-                | NodeKind::Div(a, b)
-                | NodeKind::Gt(a, b) => {
-                    add_edge(*a, to);
-                    add_edge(*b, to);
-                }
-                NodeKind::Select { cond, a, b } => {
-                    add_edge(*cond, to);
-                    add_edge(*a, to);
-                    add_edge(*b, to);
-                }
-                NodeKind::Floor(x) => add_edge(*x, to),
-                NodeKind::TapeRead { tape, addr } => {
-                    add_edge(*addr, to);
-                    tape_reads.push((*tape, to));
-                }
-                NodeKind::TapeWrite { tape, addr, val } => {
-                    add_edge(*addr, to);
-                    add_edge(*val, to);
-                    tape_writes.push((*tape, to));
-                }
-                NodeKind::Out { left, right } => {
-                    add_edge(*left, to);
-                    add_edge(*right, to);
+        Ok(CompiledGraph {
+            ops: ctx.ops,
+            initial_wires: ctx.initial_wires,
+            delay_count: ctx.next_delay as usize,
+            tapes: self.tapes,
+        })
+    }
+
+    /// Topologically sorts and emits instructions for a single scope
+    /// (either the root graph or the body of an `Oversample` block).
+    fn compile_scope(
+        &self,
+        scope_candidates: &[NodeId],
+        sub_in_node: Option<NodeId>,
+        ctx: &mut CompileCtx,
+    ) -> Result<(), String> {
+        // Exclude nodes belonging to any nested Oversample blocks within this scope
+        let mut is_nested = vec![false; self.nodes.len()];
+        for &nid in scope_candidates {
+            if let NodeKind::Oversample { inner_nodes, .. } = &self.nodes[nid] {
+                for &child in inner_nodes {
+                    is_nested[child] = true;
                 }
             }
         }
+        let scope_nodes: Vec<NodeId> = scope_candidates
+            .iter()
+            .copied()
+            .filter(|&nid| !is_nested[nid])
+            .collect();
 
-        // 2. Enforce Read-Before-Write ordering per TapeId.
-        //    For each (tape, read_node) and (tape, write_node), add an edge
-        //    read_node -> write_node unless read already depends on write.
-        for &(r_tape, r_node) in &tape_reads {
-            for &(w_tape, w_node) in &tape_writes {
-                if r_tape == w_tape && !self.depends_on(r_node, w_node) {
-                    add_edge(r_node, w_node);
+        let n = scope_nodes.len();
+        let mut local_idx = vec![usize::MAX; self.nodes.len()];
+        for (i, &nid) in scope_nodes.iter().enumerate() {
+            local_idx[nid] = i;
+        }
+
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut in_degree = vec![0usize; n];
+
+        let mut add_edge = |from_global: NodeId, to_local: usize| {
+            let from_local = local_idx[from_global];
+            if from_local != usize::MAX && from_local != to_local {
+                adj[from_local].push(to_local);
+                in_degree[to_local] += 1;
+            }
+        };
+
+        let mut tape_reads: Vec<(TapeId, usize)> = Vec::new();
+        let mut tape_writes: Vec<(TapeId, usize)> = Vec::new();
+
+        // 1. Build data dependency edges (ignoring Delay1 inputs to break cycles)
+        for (to_local, &nid) in scope_nodes.iter().enumerate() {
+            for inp in Self::node_inputs(&self.nodes[nid]) {
+                add_edge(inp, to_local);
+            }
+
+            // Additional edges for Oversample: external dependencies of inner nodes
+            if let NodeKind::Oversample { inner_nodes, .. } = &self.nodes[nid] {
+                let inner_set: HashSet<NodeId> = inner_nodes.iter().copied().collect();
+                let mut visited = vec![false; self.nodes.len()];
+                let mut external_deps = Vec::new();
+                for &inner_id in inner_nodes {
+                    self.collect_external_deps(inner_id, &inner_set, &mut visited, &mut external_deps);
+                }
+                for &dep in &external_deps {
+                    add_edge(dep, to_local);
+                }
+            }
+
+            match &self.nodes[nid] {
+                NodeKind::TapeRead { tape, .. } => tape_reads.push((*tape, to_local)),
+                NodeKind::TapeWrite { tape, .. } => tape_writes.push((*tape, to_local)),
+                _ => {}
+            }
+        }
+
+        // 2. Enforce Read-Before-Write ordering per TapeId
+        for &(r_tape, r_local) in &tape_reads {
+            for &(w_tape, w_local) in &tape_writes {
+                if r_tape == w_tape
+                    && !self.depends_on(scope_nodes[r_local], scope_nodes[w_local])
+                    && r_local != w_local
+                {
+                    adj[r_local].push(w_local);
+                    in_degree[w_local] += 1;
                 }
             }
         }
 
         // 3. Kahn's Topological Sort
-        let mut queue: VecDeque<NodeId> = in_degree
+        let mut queue: VecDeque<usize> = in_degree
             .iter()
             .enumerate()
             .filter_map(|(i, &deg)| if deg == 0 { Some(i) } else { None })
@@ -479,7 +746,7 @@ impl GraphBuilder {
 
         let mut sorted = Vec::with_capacity(n);
         while let Some(u) = queue.pop_front() {
-            sorted.push(u);
+            sorted.push(scope_nodes[u]);
             for &v in &adj[u] {
                 in_degree[v] -= 1;
                 if in_degree[v] == 0 {
@@ -489,115 +756,169 @@ impl GraphBuilder {
         }
 
         if sorted.len() != n {
-            return Err(
-                "Cycle detected without a Delay1 (feedback) node!".to_string(),
-            );
+            return Err("Cycle detected without a Delay1 (feedback) node!".to_string());
         }
 
-        // 4. Allocate wires & hoist Const values into initial_wires
-        let mut wire_map = vec![0u16; n];
-        let mut initial_wires = Vec::with_capacity(n);
+        // 4. Allocate wires & emit DelayRead opcodes
+        let mut scope_delays: Vec<(u16, NodeId)> = Vec::new();
         for &nid in &sorted {
-            let w = initial_wires.len() as u16;
-            wire_map[nid] = w;
-            initial_wires.push(match self.nodes[nid] {
+            let init_val = match self.nodes[nid] {
                 NodeKind::Const(v) => v,
                 _ => 0.0,
-            });
-        }
+            };
+            let out_w = ctx.alloc_wire(nid, init_val);
 
-        let mut ops = Vec::with_capacity(n + 8);
-        let mut delays_to_write: Vec<(u16, NodeId)> = Vec::new();
-        let mut next_delay = 0u16;
-
-        // Phase A: Emit DelayRead opcodes (read z^-1 state from previous sample)
-        for &nid in &sorted {
             if let NodeKind::Delay1 { input } = self.nodes[nid] {
-                let d_idx = next_delay;
-                next_delay += 1;
-                ops.push(OpCode::DelayRead {
+                let d_idx = ctx.next_delay;
+                ctx.next_delay += 1;
+                ctx.ops.push(OpCode::DelayRead {
                     delay_idx: d_idx,
-                    out: wire_map[nid],
+                    out: out_w,
                 });
                 if let Some(src) = input {
-                    delays_to_write.push((d_idx, src));
+                    scope_delays.push((d_idx, src));
                 }
             }
         }
 
-        // Phase B: Emit computational OpCodes in topological order
+        // 5. Emit computational OpCodes in topological order
         for &nid in &sorted {
-            let out = wire_map[nid];
-            match self.nodes[nid] {
-                NodeKind::Const(_) | NodeKind::Delay1 { .. } => {} // Const hoisted; Delay1 read already emitted
-                NodeKind::Add(a, b) => ops.push(OpCode::Add {
-                    a: wire_map[a],
-                    b: wire_map[b],
+            if Some(nid) == sub_in_node {
+                continue; // Populated by OpCode::Oversample at runtime
+            }
+            let out = ctx.wire(nid);
+            match &self.nodes[nid] {
+                NodeKind::Const(_)
+                | NodeKind::Delay1 { .. }
+                | NodeKind::SubgraphInput => {}
+                NodeKind::Add(a, b) => ctx.ops.push(OpCode::Add {
+                    a: ctx.wire(*a),
+                    b: ctx.wire(*b),
                     out,
                 }),
-                NodeKind::Sub(a, b) => ops.push(OpCode::Sub {
-                    a: wire_map[a],
-                    b: wire_map[b],
+                NodeKind::Sub(a, b) => ctx.ops.push(OpCode::Sub {
+                    a: ctx.wire(*a),
+                    b: ctx.wire(*b),
                     out,
                 }),
-                NodeKind::Mul(a, b) => ops.push(OpCode::Mul {
-                    a: wire_map[a],
-                    b: wire_map[b],
+                NodeKind::Mul(a, b) => ctx.ops.push(OpCode::Mul {
+                    a: ctx.wire(*a),
+                    b: ctx.wire(*b),
                     out,
                 }),
-                NodeKind::Div(a, b) => ops.push(OpCode::Div {
-                    a: wire_map[a],
-                    b: wire_map[b],
+                NodeKind::Div(a, b) => ctx.ops.push(OpCode::Div {
+                    a: ctx.wire(*a),
+                    b: ctx.wire(*b),
                     out,
                 }),
-                NodeKind::Gt(a, b) => ops.push(OpCode::Gt {
-                    a: wire_map[a],
-                    b: wire_map[b],
+                NodeKind::Gt(a, b) => ctx.ops.push(OpCode::Gt {
+                    a: ctx.wire(*a),
+                    b: ctx.wire(*b),
                     out,
                 }),
-                NodeKind::Select { cond, a, b } => ops.push(OpCode::Select {
-                    cond: wire_map[cond],
-                    a: wire_map[a],
-                    b: wire_map[b],
+                NodeKind::Select { cond, a, b } => ctx.ops.push(OpCode::Select {
+                    cond: ctx.wire(*cond),
+                    a: ctx.wire(*a),
+                    b: ctx.wire(*b),
                     out,
                 }),
-                NodeKind::Floor(x) => ops.push(OpCode::Floor {
-                    input: wire_map[x],
+                NodeKind::Floor(x) => ctx.ops.push(OpCode::Floor {
+                    input: ctx.wire(*x),
                     out,
                 }),
-                NodeKind::TapeRead { tape, addr } => ops.push(OpCode::TapeRead {
-                    tape,
-                    addr: wire_map[addr],
+                NodeKind::Tanh(x) => ctx.ops.push(OpCode::Tanh {
+                    input: ctx.wire(*x),
                     out,
                 }),
-                NodeKind::TapeWrite { tape, addr, val } => ops.push(OpCode::TapeWrite {
-                    tape,
-                    addr: wire_map[addr],
-                    val: wire_map[val],
+                NodeKind::TapeRead { tape, addr } => ctx.ops.push(OpCode::TapeRead {
+                    tape: *tape,
+                    addr: ctx.wire(*addr),
                     out,
                 }),
-                NodeKind::NoteFreq => ops.push(OpCode::NoteFreq { out }),
-                NodeKind::NoteGate => ops.push(OpCode::NoteGate { out }),
-                NodeKind::Out { left, right } => ops.push(OpCode::Out {
-                    left: wire_map[left],
-                    right: wire_map[right],
+                NodeKind::TapeWrite { tape, addr, val } => ctx.ops.push(OpCode::TapeWrite {
+                    tape: *tape,
+                    addr: ctx.wire(*addr),
+                    val: ctx.wire(*val),
+                    out,
                 }),
+                NodeKind::NoteFreq => ctx.ops.push(OpCode::NoteFreq { out }),
+                NodeKind::NoteGate => ctx.ops.push(OpCode::NoteGate { out }),
+                NodeKind::Out { left, right } => ctx.ops.push(OpCode::Out {
+                    left: ctx.wire(*left),
+                    right: ctx.wire(*right),
+                }),
+                NodeKind::Oversample {
+                    factor,
+                    input,
+                    sub_in_node,
+                    sub_out_node,
+                    inner_nodes,
+                } => {
+                    let out_w = out;
+                    let in_w = ctx.wire(*input);
+
+                    // Reserve placeholder slot for the Oversample header
+                    let header_pc = ctx.ops.len();
+                    ctx.ops.push(OpCode::Tanh {
+                        input: 0,
+                        out: 0,
+                    }); // Placeholder
+
+                    let start_op = ctx.ops.len() as u16;
+                    // Compile inner scope — this allocates wires for sub_in_node,
+                    // sub_out_node, and all inner ops, placing them contiguously.
+                    self.compile_scope(inner_nodes, Some(*sub_in_node), ctx)?;
+                    let end_op = ctx.ops.len() as u16;
+
+                    // Now that inner scope has run, wires for sub_in/sub_out exist
+                    let sub_in_w = ctx.wire(*sub_in_node);
+                    let sub_out_w = ctx.wire(*sub_out_node);
+
+                    ctx.ops[header_pc] = OpCode::Oversample {
+                        factor: *factor,
+                        start_op,
+                        end_op,
+                        in_wire: in_w,
+                        sub_in_wire: sub_in_w,
+                        sub_out_wire: sub_out_w,
+                        out_wire: out_w,
+                    };
+                }
             }
         }
 
-        // Phase C: Emit DelayWrite opcodes (commit new z^-1 state for next sample)
-        for (delay_idx, src) in delays_to_write {
-            ops.push(OpCode::DelayWrite {
+        // 6. Emit DelayWrite opcodes for this scope
+        for (delay_idx, src) in scope_delays {
+            ctx.ops.push(OpCode::DelayWrite {
                 delay_idx,
-                input: wire_map[src],
+                input: ctx.wire(src),
             });
         }
 
-        Ok(CompiledGraph {
-            ops,
-            initial_wires,
-            delay_count: next_delay as usize,
-            tapes: self.tapes,
-        })
+        Ok(())
+    }
+}
+
+struct CompileCtx {
+    wire_map: Vec<Option<WireId>>,
+    initial_wires: Vec<f32>,
+    next_delay: u16,
+    ops: Vec<OpCode>,
+}
+
+impl CompileCtx {
+    fn alloc_wire(&mut self, node: NodeId, init_val: f32) -> WireId {
+        if let Some(w) = self.wire_map[node] {
+            return w;
+        }
+        let w = self.initial_wires.len() as WireId;
+        self.initial_wires.push(init_val);
+        self.wire_map[node] = Some(w);
+        w
+    }
+
+    fn wire(&self, node: NodeId) -> WireId {
+        self.wire_map[node]
+            .unwrap_or_else(|| panic!("Unassigned wire for node {node}"))
     }
 }
