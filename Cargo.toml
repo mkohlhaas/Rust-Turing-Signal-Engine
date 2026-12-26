@@ -3,5 +3,8 @@ name = "turing_dsp"
 version = "0.1.0"
 edition = "2021"
 
+[lib]
+crate-type = ["cdylib"]
+
 [dependencies]
-hound = "3.5"
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug" }

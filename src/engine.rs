@@ -87,6 +87,10 @@ pub enum OpCode {
     NoteFreq { out: WireId },
     /// Read host-controlled per-voice gate (0.0 or 1.0) onto a wire
     NoteGate { out: WireId },
+    /// Read host-controlled per-voice velocity (0.0..1.0) onto a wire
+    NoteVel { out: WireId },
+    /// Read smoothed CLAP parameter value onto a wire
+    ClapParam { id: u16, out: WireId },
 
     /// Stereo audio output sink
     Out { left: WireId, right: WireId },
@@ -100,8 +104,13 @@ pub struct CompiledGraph {
 }
 
 pub struct VoiceState {
+    pub active: bool,
+    pub note_id: Option<i32>,
+    pub note: u8,
     pub pitch_hz: f32,
     pub gate: f32,
+    pub velocity: f32,
+    pub idle_samples: usize,
     pub wires: Vec<f32>,
     pub delays: Vec<f32>,
     pub tapes: Vec<Vec<f32>>,
@@ -116,21 +125,49 @@ impl VoiceState {
             .collect();
 
         Self {
+            active: false,
+            note_id: None,
+            note: 0,
             pitch_hz: 440.0,
             gate: 0.0,
+            velocity: 0.0,
+            idle_samples: 0,
             wires: graph.initial_wires.clone(),
             delays: vec![0.0; graph.delay_count],
             tapes,
+        }
+    }
+
+    pub fn trigger(&mut self, note_id: Option<i32>, note: u8, velocity: f32) {
+        self.active = true;
+        self.note_id = note_id;
+        self.note = note;
+        self.pitch_hz = 440.0 * 2.0f32.powf((note as f32 - 69.0) / 12.0);
+        self.gate = 1.0;
+        self.velocity = velocity;
+        self.idle_samples = 0;
+
+        // Reset all z^-1 states (including oversampling filters) & memory tapes
+        self.delays.fill(0.0);
+        for tape in &mut self.tapes {
+            tape.fill(0.0);
+        }
+    }
+
+    pub fn matches(&self, note_id: Option<i32>, note: u8) -> bool {
+        match (self.note_id, note_id) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.note == note,
         }
     }
 }
 
 impl CompiledGraph {
     #[inline]
-    pub fn tick_voice(&self, state: &mut VoiceState) -> (f32, f32) {
+    pub fn tick_voice(&self, state: &mut VoiceState, params: &[f32]) -> (f32, f32) {
         let mut out_l = 0.0;
         let mut out_r = 0.0;
-        self.run_op_slice(0, self.ops.len(), state, &mut out_l, &mut out_r);
+        self.run_op_slice(0, self.ops.len(), state, params, &mut out_l, &mut out_r);
         (out_l, out_r)
     }
 
@@ -139,6 +176,7 @@ impl CompiledGraph {
         start: usize,
         end: usize,
         state: &mut VoiceState,
+        params: &[f32],
         out_l: &mut f32,
         out_r: &mut f32,
     ) {
@@ -227,6 +265,7 @@ impl CompiledGraph {
                             start_op as usize,
                             end_op as usize,
                             state,
+                            params,
                             out_l,
                             out_r,
                         );
@@ -241,6 +280,10 @@ impl CompiledGraph {
                 }
                 OpCode::NoteFreq { out } => state.wires[out as usize] = state.pitch_hz,
                 OpCode::NoteGate { out } => state.wires[out as usize] = state.gate,
+                OpCode::NoteVel { out } => state.wires[out as usize] = state.velocity,
+                OpCode::ClapParam { id, out } => {
+                    state.wires[out as usize] = params[id as usize];
+                }
                 OpCode::Out { left, right } => {
                     *out_l = state.wires[left as usize];
                     *out_r = state.wires[right as usize];
@@ -380,6 +423,8 @@ pub enum NodeKind {
     },
     NoteFreq,
     NoteGate,
+    NoteVel,
+    ClapParam { id: u16 },
     Out { left: NodeId, right: NodeId },
 }
 
@@ -407,6 +452,12 @@ impl GraphContext {
     }
     pub fn note_gate(&self) -> Signal {
         GraphBuilder::with(|g| g.push(NodeKind::NoteGate))
+    }
+    pub fn note_vel(&self) -> Signal {
+        GraphBuilder::with(|g| g.push(NodeKind::NoteVel))
+    }
+    pub fn param(&self, id: u16) -> Signal {
+        GraphBuilder::with(|g| g.push(NodeKind::ClapParam { id }))
     }
     pub fn feedback(&self) -> (Signal, FeedbackHandle) {
         GraphBuilder::with(|g| {
@@ -572,10 +623,12 @@ impl GraphBuilder {
     fn node_inputs(node: &NodeKind) -> Vec<NodeId> {
         match node {
             NodeKind::Const(_)
+            | NodeKind::SubgraphInput
+            | NodeKind::Delay1 { .. }
             | NodeKind::NoteFreq
             | NodeKind::NoteGate
-            | NodeKind::SubgraphInput
-            | NodeKind::Delay1 { .. } => Vec::new(),
+            | NodeKind::NoteVel
+            | NodeKind::ClapParam { .. } => Vec::new(),
             NodeKind::Add(a, b)
             | NodeKind::Sub(a, b)
             | NodeKind::Mul(a, b)
@@ -843,6 +896,10 @@ impl GraphBuilder {
                 }),
                 NodeKind::NoteFreq => ctx.ops.push(OpCode::NoteFreq { out }),
                 NodeKind::NoteGate => ctx.ops.push(OpCode::NoteGate { out }),
+                NodeKind::NoteVel => ctx.ops.push(OpCode::NoteVel { out }),
+                NodeKind::ClapParam { id } => {
+                    ctx.ops.push(OpCode::ClapParam { id: *id, out })
+                }
                 NodeKind::Out { left, right } => ctx.ops.push(OpCode::Out {
                     left: ctx.wire(*left),
                     right: ctx.wire(*right),

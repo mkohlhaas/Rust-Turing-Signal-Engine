@@ -1,0 +1,358 @@
+mod engine;
+
+use engine::{GraphBuilder, GraphContext, Signal, VoiceState};
+use nih_plug::prelude::*;
+use std::num::NonZeroU32;
+use std::sync::Arc;
+
+const MAX_VOICES: usize = 16;
+
+// =============================================================================
+// Modular eDSL Synth Patch (Polyphonic Subtractive Voice)
+// =============================================================================
+
+fn phasor(ctx: &GraphContext, freq: Signal, sr: f32) -> Signal {
+    let (phase, w_phase) = ctx.feedback();
+    let raw = phase + freq * (1.0 / sr);
+    let wrapped = raw.gt_const(1.0).select(raw - 1.0, raw);
+    w_phase.set(wrapped);
+    phase
+}
+
+fn tpt_svf_lp(ctx: &GraphContext, input: Signal, g: Signal, k: Signal) -> Signal {
+    let (ic1eq, w_ic1) = ctx.feedback();
+    let (ic2eq, w_ic2) = ctx.feedback();
+
+    let denom = 1.0 + g * (g + k);
+    let hp = (input - k * ic1eq - g * ic1eq - ic2eq) / denom;
+    let v1 = g * hp;
+    let bp = v1 + ic1eq;
+    let v2 = g * bp;
+    let lp = v2 + ic2eq;
+
+    w_ic1.set(bp + v1);
+    w_ic2.set(lp + v2);
+
+    lp
+}
+
+fn adsr(
+    ctx: &GraphContext,
+    gate: Signal,
+    attack: f32,
+    decay: f32,
+    sustain: f32,
+    release: f32,
+) -> Signal {
+    let (state, w_state) = ctx.feedback();
+    let (env, w_env) = ctx.feedback();
+
+    let is_gated = gate.gt_const(0.0);
+    let reached_peak = env.gt_const(0.99);
+
+    let s1 = state.eq_const(0.0).select(ctx.c(1.0), state);
+    let active_state = (s1.eq_const(1.0) * reached_peak).select(ctx.c(2.0), s1);
+    let next_state = is_gated.select(active_state, ctx.c(3.0));
+    w_state.set(next_state);
+
+    let target = next_state
+        .eq_const(1.0)
+        .select(ctx.c(1.0), next_state.eq_const(2.0).select(ctx.c(sustain), ctx.c(0.0)));
+
+    let rate = next_state.eq_const(1.0).select(
+        ctx.c(attack),
+        next_state.eq_const(2.0).select(ctx.c(decay), ctx.c(release)),
+    );
+
+    let out = env + rate * (target - env);
+    w_env.set(out);
+    out
+}
+
+fn build_poly_synth_voice(ctx: &mut GraphContext, sr: f32) {
+    let freq = ctx.note_freq();
+    let gate = ctx.note_gate();
+    let vel = ctx.note_vel();
+
+    // Parameters mapped by index
+    let cutoff_param = ctx.param(0); // 0.02 .. 0.45
+    let res_param = ctx.param(1);    // 0.05 .. 1.9
+    let drive_param = ctx.param(2);  // 1.0  .. 8.0
+    let gain_param = ctx.param(3);   // 0.0  .. 0.5
+
+    // Dual detuned saw oscillators
+    let saw1 = phasor(ctx, freq, sr) * 2.0 - 1.0;
+    let saw2 = phasor(ctx, freq * 1.005, sr) * 2.0 - 1.0;
+    let osc_mix = (saw1 + saw2) * 0.5;
+
+    let env = adsr(ctx, gate, 0.003, 0.0002, 0.45, 0.00015);
+
+    // 4x oversampled filter + nonlinear saturation
+    let saturated = ctx.oversample(4, osc_mix, |ctx, x_4x| {
+        let g = (cutoff_param + env * 0.25) * 0.25;
+        let filtered = tpt_svf_lp(ctx, x_4x, g, res_param);
+        (filtered * drive_param).tanh()
+    });
+
+    let out = saturated * env * vel * gain_param;
+    ctx.out(out, out);
+}
+
+// =============================================================================
+// CLAP Parameters
+// =============================================================================
+
+#[derive(Params)]
+pub struct SynthParams {
+    #[id = "cutoff"]
+    pub cutoff: FloatParam,
+    #[id = "res"]
+    pub resonance: FloatParam,
+    #[id = "drive"]
+    pub drive: FloatParam,
+    #[id = "gain"]
+    pub gain: FloatParam,
+}
+
+impl Default for SynthParams {
+    fn default() -> Self {
+        Self {
+            cutoff: FloatParam::new(
+                "Cutoff",
+                0.12,
+                FloatRange::Skewed {
+                    min: 0.01,
+                    max: 0.45,
+                    factor: FloatRange::skew_factor(-1.5),
+                },
+            )
+            .with_smoother(SmoothingStyle::Logarithmic(20.0)),
+
+            resonance: FloatParam::new(
+                "Resonance",
+                0.6,
+                FloatRange::Linear { min: 0.05, max: 1.9 },
+            )
+            .with_smoother(SmoothingStyle::Linear(20.0)),
+
+            drive: FloatParam::new(
+                "Drive",
+                1.5,
+                FloatRange::Linear { min: 1.0, max: 8.0 },
+            )
+            .with_smoother(SmoothingStyle::Linear(20.0)),
+
+            gain: FloatParam::new(
+                "Master Gain",
+                0.25,
+                FloatRange::Linear { min: 0.0, max: 0.5 },
+            )
+            .with_smoother(SmoothingStyle::Linear(20.0)),
+        }
+    }
+}
+
+// =============================================================================
+// CLAP Plugin
+// =============================================================================
+
+pub struct TuringSynth {
+    params: Arc<SynthParams>,
+    graph: Option<engine::CompiledGraph>,
+    voices: Vec<VoiceState>,
+    next_voice_rr: usize,
+}
+
+impl Default for TuringSynth {
+    fn default() -> Self {
+        Self {
+            params: Arc::new(SynthParams::default()),
+            graph: None,
+            voices: Vec::new(),
+            next_voice_rr: 0,
+        }
+    }
+}
+
+impl Plugin for TuringSynth {
+    const NAME: &'static str = "TuringSynth";
+    const VENDOR: &'static str = "TuringDSP";
+    const URL: &'static str = "https://github.com/mkohlhaas/Rust-Turing-Signal-Engine";
+    const EMAIL: &'static str = "";
+    const VERSION: &'static str = "0.1.0";
+
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[AudioIOLayout {
+        main_input_channels: None,
+        main_output_channels: NonZeroU32::new(2),
+        ..AudioIOLayout::const_default()
+    }];
+
+    const MIDI_INPUT: MidiConfig = MidiConfig::Basic;
+    type SysExMessage = ();
+    type BackgroundTask = ();
+
+    fn params(&self) -> Arc<dyn Params> {
+        self.params.clone()
+    }
+
+    fn initialize(
+        &mut self,
+        _audio_io_layout: &AudioIOLayout,
+        buffer_config: &BufferConfig,
+        _context: &mut impl InitContext<Self>,
+    ) -> bool {
+        let compiled = GraphBuilder::build(|ctx| {
+            build_poly_synth_voice(ctx, buffer_config.sample_rate);
+        })
+        .expect("Failed to compile TuringSynth DSP graph");
+
+        // Pre-allocate all 16 voices on the main/init thread
+        self.voices = (0..MAX_VOICES)
+            .map(|_| VoiceState::new(&compiled))
+            .collect();
+        self.graph = Some(compiled);
+        true
+    }
+
+    fn reset(&mut self) {
+        for v in &mut self.voices {
+            v.active = false;
+            v.gate = 0.0;
+            v.delays.fill(0.0);
+            for t in &mut v.tapes {
+                t.fill(0.0);
+            }
+        }
+    }
+
+    fn process(
+        &mut self,
+        buffer: &mut Buffer,
+        _aux: &mut AuxiliaryBuffers,
+        context: &mut impl ProcessContext<Self>,
+    ) -> ProcessStatus {
+        let mut next_event = context.next_event();
+
+        for (sample_idx, channel_samples) in buffer.iter_samples().enumerate() {
+            // 1. Sample-accurate CLAP / MIDI event dispatch
+            while let Some(event) = next_event {
+                if event.timing() as usize > sample_idx {
+                    break;
+                }
+                match event {
+                    NoteEvent::NoteOn {
+                        note,
+                        velocity,
+                        voice_id,
+                        ..
+                    } => {
+                        let slot = self.allocate_voice();
+                        self.voices[slot].trigger(voice_id, note, velocity);
+                    }
+                    NoteEvent::NoteOff { note, voice_id, .. } => {
+                        for v in &mut self.voices {
+                            if v.active && v.matches(voice_id, note) {
+                                v.gate = 0.0;
+                            }
+                        }
+                    }
+                    NoteEvent::Choke { note, voice_id, .. } => {
+                        for v in &mut self.voices {
+                            if v.active && v.matches(voice_id, note) {
+                                v.active = false;
+                                v.gate = 0.0;
+                            }
+                        }
+                    }
+                    NoteEvent::PolyTuning {
+                        voice_id, tuning, ..
+                    } => {
+                        // CLAP per-note pitch expression (MPE / micro-pitch)
+                        for v in &mut self.voices {
+                            if v.active && v.note_id == voice_id {
+                                let semis = (v.note as f32 - 69.0) + tuning;
+                                v.pitch_hz = 440.0 * 2.0f32.powf(semis / 12.0);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                next_event = context.next_event();
+            }
+
+            // 2. Advance parameter smoothers at audio rate
+            let param_vals = [
+                self.params.cutoff.smoothed.next(),
+                self.params.resonance.smoothed.next(),
+                self.params.drive.smoothed.next(),
+                self.params.gain.smoothed.next(),
+            ];
+
+            // 3. Sum all active voices
+            // Split borrow: graph borrows self.graph immutably, voices borrows self.voices mutably
+            let graph = self.graph.as_ref();
+            let voices = &mut self.voices;
+            let mut sum_l = 0.0;
+            let mut sum_r = 0.0;
+
+            for voice in voices.iter_mut() {
+                if !voice.active {
+                    continue;
+                }
+                let g = graph.unwrap();
+                let (l, r) = g.tick_voice(voice, &param_vals);
+                sum_l += l;
+                sum_r += r;
+
+                // Auto-sleep silent voices after release tail finishes
+                if voice.gate <= 0.0 && l.abs() < 1e-5 && r.abs() < 1e-5 {
+                    voice.idle_samples += 1;
+                    if voice.idle_samples > 2048 {
+                        voice.active = false;
+                    }
+                } else {
+                    voice.idle_samples = 0;
+                }
+            }
+
+            // 4. Write stereo output to host
+            let mut out_iter = channel_samples.into_iter();
+            if let Some(l_out) = out_iter.next() {
+                *l_out = sum_l;
+            }
+            if let Some(r_out) = out_iter.next() {
+                *r_out = sum_r;
+            }
+        }
+
+        ProcessStatus::Normal
+    }
+}
+
+impl TuringSynth {
+    fn allocate_voice(&mut self) -> usize {
+        // Prefer an inactive voice first
+        if let Some(idx) = self.voices.iter().position(|v| !v.active) {
+            return idx;
+        }
+        // Otherwise steal oldest/round-robin voice
+        let idx = self.next_voice_rr;
+        self.next_voice_rr = (self.next_voice_rr + 1) % MAX_VOICES;
+        idx
+    }
+}
+
+impl ClapPlugin for TuringSynth {
+    const CLAP_ID: &'static str = "com.turingdsp.turingsynth";
+    const CLAP_DESCRIPTION: Option<&'static str> =
+        Some("Turing-complete signal-flow synthesizer");
+    const CLAP_MANUAL_URL: Option<&'static str> = None;
+    const CLAP_SUPPORT_URL: Option<&'static str> = None;
+    const CLAP_FEATURES: &'static [ClapFeature] = &[
+        ClapFeature::Instrument,
+        ClapFeature::Synthesizer,
+        ClapFeature::Stereo,
+    ];
+}
+
+nih_export_clap!(TuringSynth);
