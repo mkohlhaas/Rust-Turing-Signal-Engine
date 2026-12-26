@@ -1,0 +1,2 @@
+# No build aliases on stable cargo (the `!` syntax requires nightly -Zscript)
+# Use `make install-clap` or `./scripts/install_clap.sh` instead.
