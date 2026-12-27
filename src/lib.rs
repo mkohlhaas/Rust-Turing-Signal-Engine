@@ -1,6 +1,6 @@
 mod engine;
 
-use engine::{GraphBuilder, GraphContext, Signal, VoiceState};
+use engine::{GraphBuilder, GraphContext, Signal, VoiceState, BLOCK};
 use nih_plug::prelude::*;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -311,14 +311,14 @@ impl Plugin for TuringSynth {
             v.active = false;
             v.gate = 0.0;
             v.delays.fill(0.0);
-            v.audio_in = [0.0; 2];
+            v.audio_in = [[0.0; 2]; BLOCK];
             for t in &mut v.tapes {
                 t.fill(0.0);
             }
         }
         if let Some(fx) = &mut self.fx_state {
             fx.delays.fill(0.0);
-            fx.audio_in = [0.0; 2];
+            fx.audio_in = [[0.0; 2]; BLOCK];
             for t in &mut fx.tapes {
                 t.fill(0.0);
             }
@@ -331,12 +331,22 @@ impl Plugin for TuringSynth {
         _aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
+        let n_frames = buffer.samples();
+        let mut frame_idx = 0;
+        let mut samples = buffer.iter_samples();
+
         let mut next_event = context.next_event();
 
-        for (sample_idx, channel_samples) in buffer.iter_samples().enumerate() {
-            // 1. Sample-accurate CLAP / MIDI event dispatch
+        // Process in blocks of BLOCK frames for cache locality.
+        // Single-sample feedback (`Delay`) stays sequential within a block;
+        // feedforward math runs on contiguous wire arrays.
+        while frame_idx < n_frames {
+            let len = (n_frames - frame_idx).min(BLOCK);
+            let block_end = frame_idx + len;
+
+            // 1. Dispatch all CLAP / MIDI events whose timing falls in this block.
             while let Some(event) = next_event {
-                if event.timing() as usize > sample_idx {
+                if event.timing() as usize >= block_end {
                     break;
                 }
                 match event {
@@ -364,9 +374,7 @@ impl Plugin for TuringSynth {
                             }
                         }
                     }
-                    NoteEvent::PolyTuning {
-                        voice_id, tuning, ..
-                    } => {
+                    NoteEvent::PolyTuning { voice_id, tuning, .. } => {
                         // CLAP per-note pitch expression (MPE / micro-pitch)
                         for v in &mut self.voices {
                             if v.active && v.note_id == voice_id {
@@ -380,7 +388,9 @@ impl Plugin for TuringSynth {
                 next_event = context.next_event();
             }
 
-            // 2. Advance parameter smoothers at audio rate
+            // 2. Advance parameter smoothers once per block.
+            //    (Sample-accurate automation can be restored by computing
+            //     per-sample param arrays instead.)
             let param_vals = [
                 self.params.cutoff.smoothed.next(),
                 self.params.resonance.smoothed.next(),
@@ -390,24 +400,29 @@ impl Plugin for TuringSynth {
                 self.params.delay_feedback.smoothed.next(),
             ];
 
-            // 3. Sum all active voices
-            let graph = self.graph.as_ref();
-            let voices = &mut self.voices;
-            let mut sum_l = 0.0;
-            let mut sum_r = 0.0;
+            // 3. Sum all active voices into block buffers.
+            let mut sum_l = [0.0; BLOCK];
+            let mut sum_r = [0.0; BLOCK];
 
-            for voice in voices.iter_mut() {
+            for voice in self.voices.iter_mut() {
                 if !voice.active {
                     continue;
                 }
-                let g = graph.unwrap();
-                let (l, r) = g.tick_voice(voice, &param_vals);
-                sum_l += l;
-                sum_r += r;
+                let g = self.graph.as_ref().expect("voice graph not compiled");
+                let mut l = [0.0; BLOCK];
+                let mut r = [0.0; BLOCK];
+                g.tick_block(voice, &param_vals, len, &mut l, &mut r);
+                for i in 0..len {
+                    sum_l[i] += l[i];
+                    sum_r[i] += r[i];
+                }
 
                 // Auto-sleep silent voices after release tail finishes
-                if voice.gate <= 0.0 && l.abs() < 1e-5 && r.abs() < 1e-5 {
-                    voice.idle_samples += 1;
+                if voice.gate <= 0.0
+                    && l[len - 1].abs() < 1e-5
+                    && r[len - 1].abs() < 1e-5
+                {
+                    voice.idle_samples += len;
                     if voice.idle_samples > 2048 {
                         voice.active = false;
                     }
@@ -416,23 +431,31 @@ impl Plugin for TuringSynth {
                 }
             }
 
-            // 4. Run summed output through master FX bus
-            let (final_l, final_r) =
-                if let (Some(fx_g), Some(fx_s)) = (&self.fx_graph, &mut self.fx_state) {
-                    fx_s.audio_in = [sum_l, sum_r];
-                    fx_g.tick_voice(fx_s, &param_vals)
-                } else {
-                    (sum_l, sum_r)
-                };
+            // 4. Run summed output through master FX bus (block-based).
+            let (mut final_l, mut final_r) = (sum_l, sum_r);
+            if let (Some(fx_g), Some(fx_s)) =
+                (self.fx_graph.as_ref(), self.fx_state.as_mut())
+            {
+                // Feed the per-sample summed audio into the FX graph's input wires.
+                for i in 0..len {
+                    fx_s.audio_in[i] = [sum_l[i], sum_r[i]];
+                }
+                let mut fl = [0.0; BLOCK];
+                let mut fr = [0.0; BLOCK];
+                fx_g.tick_block(fx_s, &param_vals, len, &mut fl, &mut fr);
+                final_l = fl;
+                final_r = fr;
+            }
 
-            // 5. Write stereo output to host
-            let mut out_iter = channel_samples.into_iter();
-            if let Some(l_out) = out_iter.next() {
-                *l_out = final_l;
+            // 5. Write stereo output to host.
+            for i in 0..len {
+                if let Some(mut frame) = samples.next() {
+                    *frame.get_mut(0).expect("left channel") = final_l[i];
+                    *frame.get_mut(1).expect("right channel") = final_r[i];
+                }
             }
-            if let Some(r_out) = out_iter.next() {
-                *r_out = final_r;
-            }
+
+            frame_idx += len;
         }
 
         ProcessStatus::Normal

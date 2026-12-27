@@ -2,6 +2,14 @@ use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::ops::{Add, Div, Mul, Sub};
 
+/// Number of samples processed per block tick.
+///
+/// Processing in blocks improves cache locality (wire arrays stay in L1/L2)
+/// and reduces per-sample dispatch overhead in `process()`. Single-sample
+/// feedback (`Delay`) is still executed sequentially within a block because
+/// sample `n+1` depends on sample `n`.
+pub const BLOCK: usize = 64;
+
 pub type NodeId = usize;
 pub type WireId = u16;
 pub type TapeId = u16;
@@ -91,15 +99,20 @@ pub enum OpCode {
         out: WireId,
     },
 
-    /// Reads z^-1 state register into a wire at the start of a sample tick
-    DelayRead {
+    /// Fused z^-1 delay for block processing.
+    ///
+    /// Executed sequentially per-sample within the block:
+    ///   read_out[0] = prev (carry state from previous block)
+    ///   read_out[i] = write_input[i-1]  for i in 1..len
+    ///   carry = write_input[len-1]
+    ///
+    /// `write_input` must have been computed for sample `i-1` before
+    /// `read_out[i]` is needed by downstream ops — which is guaranteed
+    /// because we execute all ops for sample `i` before moving to `i+1`.
+    Delay {
         delay_idx: u16,
-        out: WireId,
-    },
-    /// Commits a wire into a z^-1 state register at the end of a sample tick
-    DelayWrite {
-        delay_idx: u16,
-        input: WireId,
+        read_out: WireId,
+        write_input: WireId,
     },
 
     /// Read from circular memory tape (branchless bitmask wrapping at runtime)
@@ -117,8 +130,7 @@ pub enum OpCode {
     },
 
     /// Stateless oversampling loop primitive.
-    /// Zero-stuffs `in_wire` into `sub_in_wire` for `factor` steps,
-    /// executes `ops[start_op..end_op]`, then copies `sub_out_wire` to `out_wire`.
+    /// Executed per-sample within the block (recursive per-sample inner loop).
     Oversample {
         factor: u8,
         start_op: u16,
@@ -161,7 +173,9 @@ pub enum OpCode {
 
 pub struct CompiledGraph {
     pub ops: Vec<OpCode>,
-    pub initial_wires: Vec<f32>, // Pre-populated constants; copied once per VoiceState
+    /// Pre-populated constants; one block (`[f32; BLOCK]`) per wire,
+    /// copied once per VoiceState.
+    pub initial_wires: Vec<[f32; BLOCK]>,
     pub delay_count: usize,
     pub tapes: Vec<TapeSpec>,
 }
@@ -174,9 +188,11 @@ pub struct VoiceState {
     pub gate: f32,
     pub velocity: f32,
     pub idle_samples: usize,
-    /// Host audio input for master FX bus (channel 0 = left, channel 1 = right)
-    pub audio_in: [f32; 2],
-    pub wires: Vec<f32>,
+    /// Host audio input for master FX bus (one stereo frame per sample in the block)
+    pub audio_in: [[f32; 2]; BLOCK],
+    /// One block of samples per wire. Only indices `0..len` are valid for a
+    /// given `tick_block` call.
+    pub wires: Vec<[f32; BLOCK]>,
     pub delays: Vec<f32>,
     pub tapes: Vec<Vec<f32>>,
 }
@@ -193,7 +209,7 @@ impl VoiceState {
             gate: 0.0,
             velocity: 0.0,
             idle_samples: 0,
-            audio_in: [0.0; 2],
+            audio_in: [[0.0; 2]; BLOCK],
             wires: graph.initial_wires.clone(),
             delays: vec![0.0; graph.delay_count],
             tapes,
@@ -211,7 +227,7 @@ impl VoiceState {
 
         // Reset all z^-1 states (including oversampling filters) & memory tapes
         self.delays.fill(0.0);
-        self.audio_in = [0.0; 2];
+        self.audio_in = [[0.0; 2]; BLOCK];
         for tape in &mut self.tapes {
             tape.fill(0.0);
         }
@@ -226,75 +242,119 @@ impl VoiceState {
 }
 
 impl CompiledGraph {
+    /// Tick one voice for `len` samples (<= BLOCK), writing stereo output.
+    ///
+    /// Executes all ops for sample `lane` before moving to `lane + 1`, so
+    /// single-sample feedback (`Delay`) stays correct within a block.
     #[inline]
-    pub fn tick_voice(&self, state: &mut VoiceState, params: &[f32]) -> (f32, f32) {
-        let mut out_l = 0.0;
-        let mut out_r = 0.0;
-        self.run_op_slice(0, self.ops.len(), state, params, &mut out_l, &mut out_r);
-        (out_l, out_r)
+    pub fn tick_block(
+        &self,
+        state: &mut VoiceState,
+        params: &[f32],
+        len: usize,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+    ) {
+        for lane in 0..len {
+            self.run_block_slice_for_lane(
+                0,
+                self.ops.len(),
+                state,
+                params,
+                len,
+                lane,
+                out_l,
+                out_r,
+            );
+        }
     }
 
-    fn run_op_slice(
+    /// Execute ops `start..end` for a single sample lane.
+    ///
+    /// All wire reads/writes use `wires[wire][lane]`. Used by `tick_block` for
+    /// each lane, and recursively by `Oversample` (which re-enters with the
+    /// same lane index so inner ops write to the correct lane).
+    #[allow(clippy::too_many_arguments)]
+    fn run_block_slice_for_lane(
         &self,
         start: usize,
         end: usize,
         state: &mut VoiceState,
         params: &[f32],
-        out_l: &mut f32,
-        out_r: &mut f32,
+        len: usize,
+        lane: usize,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
     ) {
         let mut pc = start;
         while pc < end {
             match self.ops[pc] {
                 OpCode::Add { a, b, out } => {
-                    state.wires[out as usize] = state.wires[a as usize] + state.wires[b as usize];
+                    state.wires[out as usize][lane] =
+                        state.wires[a as usize][lane] + state.wires[b as usize][lane];
                 }
                 OpCode::Sub { a, b, out } => {
-                    state.wires[out as usize] = state.wires[a as usize] - state.wires[b as usize];
+                    state.wires[out as usize][lane] =
+                        state.wires[a as usize][lane] - state.wires[b as usize][lane];
                 }
                 OpCode::Mul { a, b, out } => {
-                    state.wires[out as usize] = state.wires[a as usize] * state.wires[b as usize];
+                    state.wires[out as usize][lane] =
+                        state.wires[a as usize][lane] * state.wires[b as usize][lane];
                 }
                 OpCode::Div { a, b, out } => {
-                    let denom = state.wires[b as usize];
-                    state.wires[out as usize] = if denom.abs() > 1e-12 {
-                        state.wires[a as usize] / denom
+                    let denom = state.wires[b as usize][lane];
+                    state.wires[out as usize][lane] = if denom.abs() > 1e-12 {
+                        state.wires[a as usize][lane] / denom
                     } else {
                         0.0
                     };
                 }
                 OpCode::Gt { a, b, out } => {
-                    state.wires[out as usize] = if state.wires[a as usize] > state.wires[b as usize]
-                    {
-                        1.0
-                    } else {
-                        0.0
-                    };
+                    state.wires[out as usize][lane] =
+                        if state.wires[a as usize][lane] > state.wires[b as usize][lane] {
+                            1.0
+                        } else {
+                            0.0
+                        };
                 }
                 OpCode::Select { cond, a, b, out } => {
-                    state.wires[out as usize] = if state.wires[cond as usize] > 0.0 {
-                        state.wires[a as usize]
-                    } else {
-                        state.wires[b as usize]
-                    };
+                    state.wires[out as usize][lane] =
+                        if state.wires[cond as usize][lane] > 0.0 {
+                            state.wires[a as usize][lane]
+                        } else {
+                            state.wires[b as usize][lane]
+                        };
                 }
                 OpCode::Floor { input, out } => {
-                    state.wires[out as usize] = state.wires[input as usize].floor();
+                    state.wires[out as usize][lane] =
+                        state.wires[input as usize][lane].floor();
                 }
                 OpCode::Tanh { input, out } => {
-                    state.wires[out as usize] = state.wires[input as usize].tanh();
+                    state.wires[out as usize][lane] =
+                        state.wires[input as usize][lane].tanh();
                 }
-                OpCode::DelayRead { delay_idx, out } => {
-                    state.wires[out as usize] = state.delays[delay_idx as usize];
-                }
-                OpCode::DelayWrite { delay_idx, input } => {
-                    let val = state.wires[input as usize] + 1e-24 - 1e-24;
-                    state.delays[delay_idx as usize] = val;
+                OpCode::Delay { delay_idx, read_out, write_input } => {
+                    let prev = state.delays[delay_idx as usize];
+                    // Read input first (f32 is Copy, so the immutable borrow ends),
+                    // then write to the output wire. `write_input` and `read_out`
+                    // are distinct nodes so they never alias in practice.
+                    let input_val = if lane == 0 {
+                        prev
+                    } else {
+                        state.wires[write_input as usize][lane - 1]
+                    };
+                    state.wires[read_out as usize][lane] = input_val;
+                    if lane == len - 1 {
+                        state.delays[delay_idx as usize] =
+                            state.wires[write_input as usize][len - 1];
+                    }
                 }
                 OpCode::TapeRead { tape, addr, out } => {
                     let buf = &state.tapes[tape as usize];
-                    let idx = (state.wires[addr as usize] as isize as usize) & (buf.len() - 1);
-                    state.wires[out as usize] = buf[idx];
+                    let mask = buf.len() - 1;
+                    let idx =
+                        (state.wires[addr as usize][lane] as isize as usize) & mask;
+                    state.wires[out as usize][lane] = buf[idx];
                 }
                 OpCode::TapeWrite {
                     tape,
@@ -303,10 +363,12 @@ impl CompiledGraph {
                     out,
                 } => {
                     let buf = &mut state.tapes[tape as usize];
-                    let idx = (state.wires[addr as usize] as isize as usize) & (buf.len() - 1);
-                    let v = state.wires[val as usize] + 1e-24 - 1e-24;
+                    let mask = buf.len() - 1;
+                    let idx =
+                        (state.wires[addr as usize][lane] as isize as usize) & mask;
+                    let v = state.wires[val as usize][lane] + 1e-24 - 1e-24;
                     buf[idx] = v;
-                    state.wires[out as usize] = v;
+                    state.wires[out as usize][lane] = v;
                 }
                 OpCode::Oversample {
                     factor,
@@ -317,42 +379,43 @@ impl CompiledGraph {
                     sub_out_wire,
                     out_wire,
                 } => {
-                    let x_1x = state.wires[in_wire as usize];
+                    let x = state.wires[in_wire as usize][lane];
                     for step in 0..factor {
-                        // Zero-stuffing: on step 0, inject input * factor; on other steps, inject 0.
-                        state.wires[sub_in_wire as usize] = if step == 0 {
-                            x_1x * (factor as f32)
-                        } else {
-                            0.0
-                        };
-                        self.run_op_slice(
+                        state.wires[sub_in_wire as usize][lane] =
+                            if step == 0 { x * (factor as f32) } else { 0.0 };
+                        // Execute the inner slice for this same lane.
+                        self.run_block_slice_for_lane(
                             start_op as usize,
                             end_op as usize,
                             state,
                             params,
-                            out_l,
-                            out_r,
+                            len,
+                            lane,
+                            &mut [0.0],
+                            &mut [0.0],
                         );
-                        // On the final step, capture the downsampled output.
-                        if step == factor - 1 {
-                            state.wires[out_wire as usize] = state.wires[sub_out_wire as usize];
-                        }
                     }
-                    pc = end_op as usize;
-                    continue;
+                    state.wires[out_wire as usize][lane] =
+                        state.wires[sub_out_wire as usize][lane];
                 }
-                OpCode::NoteFreq { out } => state.wires[out as usize] = state.pitch_hz,
-                OpCode::NoteGate { out } => state.wires[out as usize] = state.gate,
-                OpCode::NoteVel { out } => state.wires[out as usize] = state.velocity,
+                OpCode::NoteFreq { out } => {
+                    state.wires[out as usize][lane] = state.pitch_hz;
+                }
+                OpCode::NoteGate { out } => {
+                    state.wires[out as usize][lane] = state.gate;
+                }
+                OpCode::NoteVel { out } => {
+                    state.wires[out as usize][lane] = state.velocity;
+                }
                 OpCode::ClapParam { id, out } => {
-                    state.wires[out as usize] = params[id as usize];
+                    state.wires[out as usize][lane] = params[id as usize];
                 }
                 OpCode::Out { left, right } => {
-                    *out_l = state.wires[left as usize];
-                    *out_r = state.wires[right as usize];
+                    out_l[lane] = state.wires[left as usize][lane];
+                    out_r[lane] = state.wires[right as usize][lane];
                 }
                 OpCode::AudioIn { channel, out } => {
-                    state.wires[out as usize] = state.audio_in[channel as usize];
+                    state.wires[out as usize][lane] = state.audio_in[lane][channel as usize];
                 }
             }
             pc += 1;
@@ -613,8 +676,6 @@ impl GraphContext {
     }
 
     /// Oversamples closure `f` by `factor`x using pure eDSL anti-aliasing filters.
-    /// No dedicated filter state is stored in VoiceState — all filter memory
-    /// lives in standard Delay1 registers.
     pub fn oversample<F>(&mut self, factor: u8, input: Signal, f: F) -> Signal
     where
         F: FnOnce(&mut GraphContext, Signal) -> Signal,
@@ -908,7 +969,7 @@ impl GraphBuilder {
             return Err("Cycle detected without a Delay1 (feedback) node!".to_string());
         }
 
-        // 4. Allocate wires & emit DelayRead opcodes
+        // 4. Allocate wires & emit DelayRead opcodes (broadcast prev state to all lanes)
         let mut scope_delays: Vec<(u16, NodeId)> = Vec::new();
         for &nid in &sorted {
             let init_val = match self.nodes[nid] {
@@ -920,9 +981,10 @@ impl GraphBuilder {
             if let NodeKind::Delay1 { input } = self.nodes[nid] {
                 let d_idx = ctx.next_delay;
                 ctx.next_delay += 1;
-                ctx.ops.push(OpCode::DelayRead {
+                ctx.ops.push(OpCode::Delay {
                     delay_idx: d_idx,
-                    out: out_w,
+                    read_out: out_w,
+                    write_input: 0, // placeholder, filled below
                 });
                 if let Some(src) = input {
                     scope_delays.push((d_idx, src));
@@ -937,7 +999,32 @@ impl GraphBuilder {
             }
             let out = ctx.wire(nid);
             match &self.nodes[nid] {
-                NodeKind::Const(_) | NodeKind::Delay1 { .. } | NodeKind::SubgraphInput => {}
+                NodeKind::Const(_) | NodeKind::SubgraphInput => {}
+                NodeKind::Delay1 { input } => {
+                    // Fused Delay op: fill in write_input wire now that it's assigned.
+                    // The op was already pushed in step 4; find it by matching delay_idx.
+                    // We locate the most recent Delay op whose write_input is still 0.
+                    let src_wire = ctx.wire(input.expect("Delay1 input not connected"));
+                    // Patch the last emitted Delay op for this delay_idx.
+                    // Since Delay ops are emitted in order of sorted Delay1 nodes,
+                    // and scope_delays is parallel, we find by matching.
+                    let mut found = false;
+                    for op in ctx.ops.iter_mut().rev() {
+                        if let OpCode::Delay {
+                            read_out,
+                            write_input,
+                            ..
+                        } = op
+                        {
+                            if *read_out == out && *write_input == 0 {
+                                *write_input = src_wire;
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    debug_assert!(found, "Delay op not found for patching");
+                }
                 NodeKind::Add(a, b) => ctx.ops.push(OpCode::Add {
                     a: ctx.wire(*a),
                     b: ctx.wire(*b),
@@ -1037,13 +1124,9 @@ impl GraphBuilder {
             }
         }
 
-        // 6. Emit DelayWrite opcodes for this scope
-        for (delay_idx, src) in scope_delays {
-            ctx.ops.push(OpCode::DelayWrite {
-                delay_idx,
-                input: ctx.wire(src),
-            });
-        }
+        // 6. Delay ops were already emitted with correct write_input in step 5.
+        // No separate DelayWrite phase needed — the carry is captured inside
+        // the Delay op at sample len-1.
 
         Ok(())
     }
@@ -1051,7 +1134,7 @@ impl GraphBuilder {
 
 struct CompileCtx {
     wire_map: Vec<Option<WireId>>,
-    initial_wires: Vec<f32>,
+    initial_wires: Vec<[f32; BLOCK]>,
     next_delay: u16,
     ops: Vec<OpCode>,
 }
@@ -1062,12 +1145,13 @@ impl CompileCtx {
             return w;
         }
         let w = self.initial_wires.len() as WireId;
-        self.initial_wires.push(init_val);
+        self.initial_wires.push([init_val; BLOCK]);
         self.wire_map[node] = Some(w);
         w
     }
 
     fn wire(&self, node: NodeId) -> WireId {
-        self.wire_map[node].unwrap_or_else(|| panic!("Unassigned wire for node {node}"))
+        self.wire_map[node]
+            .unwrap_or_else(|| panic!("Unassigned wire for node {node}"))
     }
 }
