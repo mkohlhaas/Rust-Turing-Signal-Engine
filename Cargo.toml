@@ -8,3 +8,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug" }
+cranelift-codegen = "0.110"
+cranelift-jit = "0.110"
+cranelift-frontend = "0.110"
+cranelift-module = "0.110"
+target-lexicon = "0.12"

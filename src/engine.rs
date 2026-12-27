@@ -326,6 +326,9 @@ pub struct CompiledGraph {
     pub initial_wires: Vec<[f32; BLOCK]>,
     pub delay_count: usize,
     pub tapes: Vec<TapeSpec>,
+    /// JIT-compiled version of the op schedule (None if compilation fails;
+    /// falls back to the scalar interpreter).
+    pub jit: Option<crate::jit::JitCompiledGraph>,
 }
 
 pub struct VoiceState {
@@ -414,6 +417,44 @@ impl CompiledGraph {
                 out_l,
                 out_r,
             );
+        }
+    }
+
+    /// Tick one voice using the JIT-compiled function.
+    ///
+    /// Falls back to the scalar `tick_block` if JIT is not available.
+    pub fn tick_block_jit(
+        &self,
+        state: &mut VoiceState,
+        params: &[f32],
+        audio_in: &[[f32; 2]],
+        len: usize,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+    ) {
+        if let Some(ref jit) = self.jit {
+            unsafe {
+                jit.call(
+                    &mut state.wires,
+                    &mut state.delays,
+                    &mut state.tapes,
+                    &self
+                        .tapes
+                        .iter()
+                        .map(|t| t.len)
+                        .collect::<Vec<_>>(),
+                    params,
+                    audio_in,
+                    state.pitch_hz,
+                    state.gate,
+                    state.velocity,
+                    len,
+                    out_l,
+                    out_r,
+                );
+            }
+        } else {
+            self.tick_block(state, params, len, out_l, out_r);
         }
     }
 
@@ -1290,11 +1331,22 @@ impl GraphBuilder {
         // Peephole optimizations: dead-code elimination + FMA fusion
         peephole_optimize(&mut ctx.ops);
 
+        // Attempt JIT compilation (falls back to None on failure)
+        let jit = crate::jit::JitCompiledGraph::new(
+            &ctx.ops,
+            ctx.initial_wires.len(),
+            ctx.next_delay as usize,
+            self.tapes.len(),
+            6, // param_count: cutoff, res, drive, gain, delay_mix, delay_feedback
+        )
+        .ok();
+
         Ok(CompiledGraph {
             ops: ctx.ops,
             initial_wires: ctx.initial_wires,
             delay_count: ctx.next_delay as usize,
             tapes: self.tapes,
+            jit,
         })
     }
 

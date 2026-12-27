@@ -5,6 +5,8 @@ use nih_plug::prelude::*;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
+mod jit;
+
 // Default polyphony; can be changed by constructing the plugin with a
 // different voice count before activation.
 const DEFAULT_MAX_VOICES: usize = 16;
@@ -453,7 +455,8 @@ impl Plugin for TuringSynth {
                         let g = self.graph.as_ref().expect("voice graph not compiled");
                         let mut l = [0.0; BLOCK];
                         let mut r = [0.0; BLOCK];
-                        g.tick_block(voice, &param_vals, len, &mut l, &mut r);
+                        let audio_in = voice.audio_in; // Copy: [[f32; 2]; BLOCK] is Copy
+                        g.tick_block_jit(voice, &param_vals, &audio_in, len, &mut l, &mut r);
                         for i in 0..len {
                             sum_l[i] += l[i];
                             sum_r[i] += r[i];
@@ -486,7 +489,8 @@ impl Plugin for TuringSynth {
                 }
                 let mut fl = [0.0; BLOCK];
                 let mut fr = [0.0; BLOCK];
-                fx_g.tick_block(fx_s, &param_vals, len, &mut fl, &mut fr);
+                let audio_in = fx_s.audio_in; // Copy: [[f32; 2]; BLOCK] is Copy
+                fx_g.tick_block_jit(fx_s, &param_vals, &audio_in, len, &mut fl, &mut fr);
                 final_l = fl;
                 final_r = fr;
             }
