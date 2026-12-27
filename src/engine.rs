@@ -1141,6 +1141,16 @@ impl GraphContext {
         y
     }
 
+    /// 1-pole lowpass filter in pure eDSL.
+    /// y[n] = y[n-1] + g * (x[n] - y[n-1])
+    /// Uses one Delay1 register for state.
+    pub fn one_pole_lp(&self, input: Signal, g: f32) -> Signal {
+        let (z, w_z) = self.feedback();
+        let y = z + g * (input - z);
+        w_z.set(y);
+        y
+    }
+
     /// 4th-order Butterworth lowpass filter (24 dB/oct) in pure eDSL.
     /// Cascades two 2nd-order biquads (Q = 0.5412 and Q = 1.3066).
     pub fn butterworth_4th_lp(&self, input: Signal, norm_freq: f32) -> Signal {
@@ -1152,6 +1162,8 @@ impl GraphContext {
     }
 
     /// Oversamples closure `f` by `factor`x using pure eDSL anti-aliasing filters.
+    /// Uses 1-pole filters instead of 4th-order Butterworth to reduce Delay1
+    /// state (2 registers instead of 8) and math ops per oversample block.
     pub fn oversample<F>(&mut self, factor: u8, input: Signal, f: F) -> Signal
     where
         F: FnOnce(&mut GraphContext, Signal) -> Signal,
@@ -1165,15 +1177,16 @@ impl GraphContext {
         // Raw zero-stuffed wire populated by OpCode::Oversample at runtime
         let raw_sub_in = GraphBuilder::with(|g| g.push(NodeKind::SubgraphInput));
 
-        // Anti-imaging upsampling filter (pure eDSL Delay1 + Mul + Add)
+        // Anti-imaging upsampling filter (1-pole, one Delay1 register)
         let norm_freq = 0.21 / (factor as f32);
-        let upsampled_in = self.butterworth_4th_lp(raw_sub_in, norm_freq);
+        let g = (2.0 * std::f32::consts::PI * norm_freq).clamp(0.001, 0.999);
+        let upsampled_in = self.one_pole_lp(raw_sub_in, g);
 
         // User's oversampled DSP closure
         let user_out = f(self, upsampled_in);
 
-        // Anti-aliasing downsampling filter (pure eDSL Delay1 + Mul + Add)
-        let downsampled_out = self.butterworth_4th_lp(user_out, norm_freq);
+        // Anti-aliasing downsampling filter (1-pole, one Delay1 register)
+        let downsampled_out = self.one_pole_lp(user_out, g);
 
         let inner_nodes = GraphBuilder::with(|g| {
             g.scope_stack
