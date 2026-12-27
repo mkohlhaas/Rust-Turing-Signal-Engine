@@ -74,6 +74,14 @@ pub enum OpCode {
         b: WireId,
         out: WireId,
     },
+    /// Fused multiply-add: out = a * b + c. Produced by the peephole optimizer
+    /// when it detects a `Mul` immediately followed by an `Add` on the same temp wire.
+    FusedMulAdd {
+        a: WireId,
+        b: WireId,
+        c: WireId,
+        out: WireId,
+    },
     Div {
         a: WireId,
         b: WireId,
@@ -300,6 +308,11 @@ impl CompiledGraph {
                 OpCode::Mul { a, b, out } => {
                     state.wires[out as usize][lane] =
                         state.wires[a as usize][lane] * state.wires[b as usize][lane];
+                }
+                OpCode::FusedMulAdd { a, b, c, out } => {
+                    state.wires[out as usize][lane] = state.wires[a as usize][lane]
+                        * state.wires[b as usize][lane]
+                        + state.wires[c as usize][lane];
                 }
                 OpCode::Div { a, b, out } => {
                     let denom = state.wires[b as usize][lane];
@@ -852,6 +865,9 @@ impl GraphBuilder {
 
         self.compile_scope(&all_nodes, None, &mut ctx)?;
 
+        // Peephole optimizations: dead-code elimination + FMA fusion
+        peephole_optimize(&mut ctx.ops);
+
         Ok(CompiledGraph {
             ops: ctx.ops,
             initial_wires: ctx.initial_wires,
@@ -1130,6 +1146,147 @@ impl GraphBuilder {
 
         Ok(())
     }
+}
+
+/// Peephole optimizations on the compiled op schedule.
+///
+/// Runs two passes:
+/// 1. **Dead-code elimination** via backward liveness analysis. Ops whose
+///    output wire is never read (transitively from `Out`) are removed.
+/// 2. **FMA fusion**: a `Mul(a, b, t)` immediately followed by `Add(t, c, out)`
+///    is fused into a single `FusedMulAdd(a, b, c, out)`, saving one op and one
+///    temp wire per fusion.
+pub fn peephole_optimize(ops: &mut Vec<OpCode>) {
+    use std::collections::HashSet;
+
+    // =========================================================================
+    // Pass 1: Dead-code elimination via backward liveness
+    // =========================================================================
+    let mut live_wires: HashSet<WireId> = HashSet::new();
+    let mut live_ops: Vec<bool> = vec![false; ops.len()];
+
+    // Root set: wires read by `Out` are always live
+    for (i, op) in ops.iter().enumerate() {
+        if let OpCode::Out { left, right } = op {
+            live_wires.insert(*left);
+            live_wires.insert(*right);
+            live_ops[i] = true;
+        }
+    }
+
+    // Scan backwards: an op is live if it writes a live wire.
+    for (i, op) in ops.iter().enumerate().rev() {
+        let written = match op {
+            OpCode::Add { out, .. }
+            | OpCode::Sub { out, .. }
+            | OpCode::Mul { out, .. }
+            | OpCode::Div { out, .. }
+            | OpCode::Gt { out, .. }
+            | OpCode::Select { out, .. }
+            | OpCode::Floor { out, .. }
+            | OpCode::Tanh { out, .. } => *out,
+            OpCode::Delay { read_out, .. } => *read_out,
+            OpCode::TapeRead { out, .. } | OpCode::TapeWrite { out, .. } => *out,
+            OpCode::Oversample { out_wire, .. } => *out_wire,
+            OpCode::NoteFreq { out }
+            | OpCode::NoteGate { out }
+            | OpCode::NoteVel { out }
+            | OpCode::ClapParam { out, .. }
+            | OpCode::AudioIn { out, .. }
+            | OpCode::FusedMulAdd { out, .. } => *out,
+            OpCode::Out { .. } => continue,
+        };
+
+        if live_wires.contains(&written) {
+            live_ops[i] = true;
+            live_wires.remove(&written);
+
+            // Mark input wires as live
+            match op {
+                OpCode::Add { a, b, .. }
+                | OpCode::Sub { a, b, .. }
+                | OpCode::Mul { a, b, .. }
+                | OpCode::Div { a, b, .. }
+                | OpCode::Gt { a, b, .. } => {
+                    live_wires.insert(*a);
+                    live_wires.insert(*b);
+                }
+                OpCode::FusedMulAdd { a, b, c, .. } => {
+                    live_wires.insert(*a);
+                    live_wires.insert(*b);
+                    live_wires.insert(*c);
+                }
+                OpCode::Select { cond, a, b, .. } => {
+                    live_wires.insert(*cond);
+                    live_wires.insert(*a);
+                    live_wires.insert(*b);
+                }
+                OpCode::Floor { input, .. } | OpCode::Tanh { input, .. } => {
+                    live_wires.insert(*input);
+                }
+                OpCode::Delay { write_input, .. } => {
+                    live_wires.insert(*write_input);
+                }
+                OpCode::TapeRead { addr, .. } => {
+                    live_wires.insert(*addr);
+                }
+                OpCode::TapeWrite { addr, val, .. } => {
+                    live_wires.insert(*addr);
+                    live_wires.insert(*val);
+                }
+                OpCode::Oversample { in_wire, .. } => {
+                    live_wires.insert(*in_wire);
+                }
+                OpCode::NoteFreq { .. }
+                | OpCode::NoteGate { .. }
+                | OpCode::NoteVel { .. }
+                | OpCode::ClapParam { .. }
+                | OpCode::AudioIn { .. }
+                | OpCode::Out { .. } => {}
+            }
+        }
+    }
+
+    // Compact: keep only live ops
+    let mut kept: Vec<OpCode> = Vec::with_capacity(ops.len());
+    for (i, op) in ops.iter().enumerate() {
+        if live_ops[i] {
+            kept.push(*op);
+        }
+    }
+    *ops = kept;
+
+    // =========================================================================
+    // Pass 2: FMA fusion
+    // =========================================================================
+    // Pattern: Mul(a, b, t) followed immediately by Add(t, c, out)
+    //          (or Add(c, t, out) — add is commutative)
+    // Replace with FusedMulAdd(a, b, c, out)
+    let mut fused: Vec<OpCode> = Vec::with_capacity(ops.len());
+    let mut i = 0;
+    while i < ops.len() {
+        if i + 1 < ops.len() {
+            let mul = &ops[i];
+            let add = &ops[i + 1];
+            if let (OpCode::Mul { a, b, out: t }, OpCode::Add { a: ta, b: tb, out }) = (mul, add)
+            {
+                if *ta == *t || *tb == *t {
+                    let c = if *ta == *t { *tb } else { *ta };
+                    fused.push(OpCode::FusedMulAdd {
+                        a: *a,
+                        b: *b,
+                        c,
+                        out: *out,
+                    });
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        fused.push(ops[i]);
+        i += 1;
+    }
+    *ops = fused;
 }
 
 struct CompileCtx {
