@@ -414,6 +414,7 @@ impl CompiledGraph {
                 params,
                 len,
                 lane,
+                false,
                 out_l,
                 out_r,
             );
@@ -691,6 +692,7 @@ impl CompiledGraph {
                                     params,
                                     len,
                                     lane,
+                                    true,
                                     &mut [0.0],
                                     &mut [0.0],
                                 );
@@ -754,6 +756,7 @@ impl CompiledGraph {
         params: &[f32],
         len: usize,
         lane: usize,
+        substep_mode: bool,
         out_l: &mut [f32],
         out_r: &mut [f32],
     ) {
@@ -810,19 +813,19 @@ impl CompiledGraph {
                         state.wires[input as usize][lane].tanh();
                 }
                 OpCode::Delay { delay_idx, read_out, write_input } => {
-                    let prev = state.delays[delay_idx as usize];
-                    // Read input first (f32 is Copy, so the immutable borrow ends),
-                    // then write to the output wire. `write_input` and `read_out`
-                    // are distinct nodes so they never alias in practice.
-                    let input_val = if lane == 0 {
+                    let d_idx = delay_idx as usize;
+                    let prev = state.delays[d_idx];
+                    // In substep mode (oversample inner ops), the Delay carry
+                    // persists between sub-steps within the same sample, not
+                    // between lanes. Always read/write state.delays directly.
+                    let input_val = if substep_mode || lane == 0 {
                         prev
                     } else {
                         state.wires[write_input as usize][lane - 1]
                     };
                     state.wires[read_out as usize][lane] = input_val;
-                    if lane == len - 1 {
-                        state.delays[delay_idx as usize] =
-                            state.wires[write_input as usize][len - 1];
+                    if substep_mode || lane == len - 1 {
+                        state.delays[d_idx] = state.wires[write_input as usize][lane];
                     }
                 }
                 OpCode::TapeRead { tape, addr, out } => {
@@ -860,6 +863,8 @@ impl CompiledGraph {
                         state.wires[sub_in_wire as usize][lane] =
                             if step == 0 { x * (factor as f32) } else { 0.0 };
                         // Execute the inner slice for this same lane.
+                        // substep_mode=true: Delay carry persists between
+                        // sub-steps within this sample.
                         self.run_block_slice_for_lane(
                             start_op as usize,
                             end_op as usize,
@@ -867,6 +872,7 @@ impl CompiledGraph {
                             params,
                             len,
                             lane,
+                            true,
                             &mut [0.0],
                             &mut [0.0],
                         );
