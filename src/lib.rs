@@ -415,12 +415,12 @@ impl Plugin for TuringSynth {
             let voice_chunks = self.voices.chunks_mut(SIMD_VOICES);
             for chunk in voice_chunks {
                 if chunk.len() == SIMD_VOICES {
-                    // SIMD path: 4 voices at once
+                    // SIMD path: 4 voices at once (JIT SIMD if available, else interpreted SIMD)
                     let arr: &mut [VoiceState; SIMD_VOICES] = chunk.try_into().unwrap();
                     let mut l_out = [[0.0; BLOCK]; SIMD_VOICES];
                     let mut r_out = [[0.0; BLOCK]; SIMD_VOICES];
                     let g = self.graph.as_ref().expect("voice graph not compiled");
-                    g.tick_block_simd4(arr, &param_vals, len, &mut l_out, &mut r_out);
+                    g.tick_block_jit_simd4(arr, &param_vals, len, &mut l_out, &mut r_out);
 
                     // Sum horizontally and check auto-sleep per voice
                     for v in 0..SIMD_VOICES {

@@ -329,6 +329,9 @@ pub struct CompiledGraph {
     /// JIT-compiled version of the op schedule (None if compilation fails;
     /// falls back to the scalar interpreter).
     pub jit: Option<crate::jit::JitCompiledGraph>,
+    /// JIT-compiled version that processes 4 voices in parallel via F32X4
+    /// vectors (None if compilation fails or SIMD not available).
+    pub jit_simd4: Option<crate::jit::JitCompiledGraphSimd4>,
 }
 
 pub struct VoiceState {
@@ -456,6 +459,47 @@ impl CompiledGraph {
             }
         } else {
             self.tick_block(state, params, len, out_l, out_r);
+        }
+    }
+
+    /// Tick 4 voices using the cross-voice SIMD JIT-compiled function.
+    ///
+    /// Feedforward math runs as F32X4 vector instructions across all 4 voices.
+    /// Falls back to `tick_block_simd4` (interpreted SIMD) if JIT SIMD is
+    /// not available.
+    pub fn tick_block_jit_simd4(
+        &self,
+        voices: &mut [VoiceState; SIMD_VOICES],
+        params: &[f32],
+        len: usize,
+        out_l: &mut [[f32; BLOCK]; SIMD_VOICES],
+        out_r: &mut [[f32; BLOCK]; SIMD_VOICES],
+    ) {
+        if let Some(ref jit) = self.jit_simd4 {
+            unsafe {
+                // Destructure to avoid borrowing multiple array elements mutably at once
+                let [v0, v1, v2, v3] = voices;
+                jit.call(
+                    [&mut v0.wires, &mut v1.wires, &mut v2.wires, &mut v3.wires],
+                    [&mut v0.delays, &mut v1.delays, &mut v2.delays, &mut v3.delays],
+                    [&mut v0.tapes, &mut v1.tapes, &mut v2.tapes, &mut v3.tapes],
+                    &self
+                        .tapes
+                        .iter()
+                        .map(|t| t.len)
+                        .collect::<Vec<_>>(),
+                    params,
+                    [&v0.audio_in, &v1.audio_in, &v2.audio_in, &v3.audio_in],
+                    [v0.pitch_hz, v1.pitch_hz, v2.pitch_hz, v3.pitch_hz],
+                    [v0.gate, v1.gate, v2.gate, v3.gate],
+                    [v0.velocity, v1.velocity, v2.velocity, v3.velocity],
+                    len,
+                    out_l,
+                    out_r,
+                );
+            }
+        } else {
+            self.tick_block_simd4(voices, params, len, out_l, out_r);
         }
     }
 
@@ -1360,12 +1404,23 @@ impl GraphBuilder {
         )
         .ok();
 
+        // Attempt cross-voice SIMD JIT compilation (falls back to None on failure)
+        let jit_simd4 = crate::jit::JitCompiledGraphSimd4::new(
+            &ctx.ops,
+            ctx.initial_wires.len(),
+            ctx.next_delay as usize,
+            self.tapes.len(),
+            6,
+        )
+        .ok();
+
         Ok(CompiledGraph {
             ops: ctx.ops,
             initial_wires: ctx.initial_wires,
             delay_count: ctx.next_delay as usize,
             tapes: self.tapes,
             jit,
+            jit_simd4,
         })
     }
 
