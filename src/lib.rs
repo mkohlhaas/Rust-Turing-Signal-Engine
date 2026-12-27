@@ -5,7 +5,9 @@ use nih_plug::prelude::*;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-const MAX_VOICES: usize = 16;
+// Default polyphony; can be changed by constructing the plugin with a
+// different voice count before activation.
+const DEFAULT_MAX_VOICES: usize = 16;
 
 // =============================================================================
 // Modular eDSL Synth Patch (Polyphonic Subtractive Voice)
@@ -237,6 +239,7 @@ pub struct TuringSynth {
     graph: Option<engine::CompiledGraph>,
     voices: Vec<VoiceState>,
     next_voice_rr: usize,
+    max_voices: usize,
 
     // Global Master Effects Bus (runs once per sample after voice sum)
     fx_graph: Option<engine::CompiledGraph>,
@@ -250,6 +253,7 @@ impl Default for TuringSynth {
             graph: None,
             voices: Vec::new(),
             next_voice_rr: 0,
+            max_voices: DEFAULT_MAX_VOICES,
             fx_graph: None,
             fx_state: None,
         }
@@ -293,8 +297,8 @@ impl Plugin for TuringSynth {
         })
         .expect("Failed to compile master FX graph");
 
-        // Pre-allocate all 16 voices on the main/init thread
-        self.voices = (0..MAX_VOICES)
+        // Pre-allocate all voices on the main/init thread
+        self.voices = (0..self.max_voices)
             .map(|_| VoiceState::new(&compiled))
             .collect();
         self.graph = Some(compiled);
@@ -470,7 +474,7 @@ impl TuringSynth {
         }
         // Otherwise steal oldest/round-robin voice
         let idx = self.next_voice_rr;
-        self.next_voice_rr = (self.next_voice_rr + 1) % MAX_VOICES;
+        self.next_voice_rr = (self.next_voice_rr + 1) % self.max_voices;
         idx
     }
 }
