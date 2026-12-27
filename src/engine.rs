@@ -2,7 +2,147 @@ use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::ops::{Add, Div, Mul, Sub};
 
-/// Number of samples processed per block tick.
+/// Number of voices processed in parallel per SIMD group.
+///
+/// Voices are independent, so we can compute 4 voices' worth of feedforward
+/// math in parallel SSE registers. Single-sample feedback (`Delay`) and
+/// memory tape access remain per-voice scalar within the group.
+#[cfg(target_arch = "x86_64")]
+pub const SIMD_VOICES: usize = 4;
+
+#[cfg(not(target_arch = "x86_64"))]
+pub const SIMD_VOICES: usize = 1;
+
+// =============================================================================
+// Cross-voice SIMD helpers (x86_64 SSE, stable std::arch)
+// =============================================================================
+
+/// A vector of 4 f32 lanes, one voice per lane.
+///
+/// On x86_64 this is backed by `__m128` SSE registers; on other targets it
+/// degrades to a plain `[f32; 4]` with scalar element-wise ops.
+#[cfg(target_arch = "x86_64")]
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug)]
+pub struct Simd4(std::arch::x86_64::__m128);
+
+#[cfg(target_arch = "x86_64")]
+impl Simd4 {
+    #[inline(always)]
+    pub fn from_array(a: [f32; 4]) -> Self {
+        unsafe { Self(std::arch::x86_64::_mm_setr_ps(a[0], a[1], a[2], a[3])) }
+    }
+
+    #[inline(always)]
+    pub fn to_array(self) -> [f32; 4] {
+        let mut a = [0.0f32; 4];
+        unsafe { std::arch::x86_64::_mm_storeu_ps(a.as_mut_ptr(), self.0) };
+        a
+    }
+
+    #[inline(always)]
+    pub fn add(self, other: Self) -> Self {
+        unsafe { Self(std::arch::x86_64::_mm_add_ps(self.0, other.0)) }
+    }
+
+    #[inline(always)]
+    pub fn sub(self, other: Self) -> Self {
+        unsafe { Self(std::arch::x86_64::_mm_sub_ps(self.0, other.0)) }
+    }
+
+    #[inline(always)]
+    pub fn mul(self, other: Self) -> Self {
+        unsafe { Self(std::arch::x86_64::_mm_mul_ps(self.0, other.0)) }
+    }
+
+    #[inline(always)]
+    pub fn div(self, other: Self) -> Self {
+        unsafe { Self(std::arch::x86_64::_mm_div_ps(self.0, other.0)) }
+    }
+
+    /// Component-wise greater-than: returns bitmask where lane i is set if self[i] > other[i].
+    #[inline(always)]
+    pub fn cmp_gt(self, other: Self) -> u32 {
+        unsafe {
+            std::arch::x86_64::_mm_movemask_ps(std::arch::x86_64::_mm_cmpgt_ps(self.0, other.0))
+                as u32
+        }
+    }
+
+    /// Blend: where mask lane is set, take `other`, else take `self`.
+    #[inline(always)]
+    pub fn blend(self, mask: u32, other: Self) -> Self {
+        unsafe {
+            let sel = std::arch::x86_64::_mm_castsi128_ps(std::arch::x86_64::_mm_set_epi32(
+                -((mask >> 3 & 1) as i32),
+                -((mask >> 2 & 1) as i32),
+                -((mask >> 1 & 1) as i32),
+                -((mask & 1) as i32),
+            ));
+            Self(std::arch::x86_64::_mm_blendv_ps(self.0, other.0, sel))
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug)]
+pub struct Simd4([f32; 4]);
+
+#[cfg(not(target_arch = "x86_64"))]
+impl Simd4 {
+    #[inline(always)]
+    pub fn from_array(a: [f32; 4]) -> Self {
+        Self(a)
+    }
+
+    #[inline(always)]
+    pub fn to_array(self) -> [f32; 4] {
+        self.0
+    }
+
+    #[inline(always)]
+    pub fn add(self, other: Self) -> Self {
+        Self([self.0[0] + other.0[0], self.0[1] + other.0[1], self.0[2] + other.0[2], self.0[3] + other.0[3]])
+    }
+
+    #[inline(always)]
+    pub fn sub(self, other: Self) -> Self {
+        Self([self.0[0] - other.0[0], self.0[1] - other.0[1], self.0[2] - other.0[2], self.0[3] - other.0[3]])
+    }
+
+    #[inline(always)]
+    pub fn mul(self, other: Self) -> Self {
+        Self([self.0[0] * other.0[0], self.0[1] * other.0[1], self.0[2] * other.0[2], self.0[3] * other.0[3]])
+    }
+
+    #[inline(always)]
+    pub fn div(self, other: Self) -> Self {
+        Self([self.0[0] / other.0[0], self.0[1] / other.0[1], self.0[2] / other.0[2], self.0[3] / other.0[3]])
+    }
+
+    #[inline(always)]
+    pub fn cmp_gt(self, other: Self) -> u32 {
+        let mut mask = 0u32;
+        for i in 0..4 {
+            if self.0[i] > other.0[i] {
+                mask |= 1 << i;
+            }
+        }
+        mask
+    }
+
+    #[inline(always)]
+    pub fn blend(self, mask: u32, other: Self) -> Self {
+        let mut out = self.0;
+        for i in 0..4 {
+            if (mask >> i) & 1 == 1 {
+                out[i] = other.0[i];
+            }
+        }
+        Self(out)
+    }
+}
 ///
 /// Processing in blocks improves cache locality (wire arrays stay in L1/L2)
 /// and reduces per-sample dispatch overhead in `process()`. Single-sample
@@ -274,6 +414,288 @@ impl CompiledGraph {
                 out_l,
                 out_r,
             );
+        }
+    }
+
+    /// Tick `SIMD_VOICES` voices in parallel using cross-voice SIMD.
+    ///
+    /// Each wire value is stored as a `Simd4` with one lane per voice, so
+    /// feedforward math (Add/Mul/Sub/etc.) executes as a single SSE
+    /// instruction across all 4 voices. Single-sample feedback (`Delay`),
+    /// tape access, and oversampling remain per-voice scalar — these are
+    /// executed in a small inner loop over the 4 voices.
+    ///
+    /// `voices` must contain exactly `SIMD_VOICES` entries.
+    pub fn tick_block_simd4(
+        &self,
+        voices: &mut [VoiceState; SIMD_VOICES],
+        params: &[f32],
+        len: usize,
+        out_l: &mut [[f32; BLOCK]; SIMD_VOICES],
+        out_r: &mut [[f32; BLOCK]; SIMD_VOICES],
+    ) {
+        for lane in 0..len {
+            // Execute all ops for this sample lane across all voices.
+            // SIMD-able ops run as one vector op; scalar ops run per-voice.
+            for op in &self.ops {
+                match op {
+                    // ----- SIMD-able arithmetic -----
+                    OpCode::Add { a, b, out } => {
+                        let va = Simd4::from_array([
+                            voices[0].wires[*a as usize][lane],
+                            voices[1].wires[*a as usize][lane],
+                            voices[2].wires[*a as usize][lane],
+                            voices[3].wires[*a as usize][lane],
+                        ]);
+                        let vb = Simd4::from_array([
+                            voices[0].wires[*b as usize][lane],
+                            voices[1].wires[*b as usize][lane],
+                            voices[2].wires[*b as usize][lane],
+                            voices[3].wires[*b as usize][lane],
+                        ]);
+                        let r = va.add(vb).to_array();
+                        voices[0].wires[*out as usize][lane] = r[0];
+                        voices[1].wires[*out as usize][lane] = r[1];
+                        voices[2].wires[*out as usize][lane] = r[2];
+                        voices[3].wires[*out as usize][lane] = r[3];
+                    }
+                    OpCode::Sub { a, b, out } => {
+                        let va = Simd4::from_array([
+                            voices[0].wires[*a as usize][lane],
+                            voices[1].wires[*a as usize][lane],
+                            voices[2].wires[*a as usize][lane],
+                            voices[3].wires[*a as usize][lane],
+                        ]);
+                        let vb = Simd4::from_array([
+                            voices[0].wires[*b as usize][lane],
+                            voices[1].wires[*b as usize][lane],
+                            voices[2].wires[*b as usize][lane],
+                            voices[3].wires[*b as usize][lane],
+                        ]);
+                        let r = va.sub(vb).to_array();
+                        voices[0].wires[*out as usize][lane] = r[0];
+                        voices[1].wires[*out as usize][lane] = r[1];
+                        voices[2].wires[*out as usize][lane] = r[2];
+                        voices[3].wires[*out as usize][lane] = r[3];
+                    }
+                    OpCode::Mul { a, b, out } => {
+                        let va = Simd4::from_array([
+                            voices[0].wires[*a as usize][lane],
+                            voices[1].wires[*a as usize][lane],
+                            voices[2].wires[*a as usize][lane],
+                            voices[3].wires[*a as usize][lane],
+                        ]);
+                        let vb = Simd4::from_array([
+                            voices[0].wires[*b as usize][lane],
+                            voices[1].wires[*b as usize][lane],
+                            voices[2].wires[*b as usize][lane],
+                            voices[3].wires[*b as usize][lane],
+                        ]);
+                        let r = va.mul(vb).to_array();
+                        voices[0].wires[*out as usize][lane] = r[0];
+                        voices[1].wires[*out as usize][lane] = r[1];
+                        voices[2].wires[*out as usize][lane] = r[2];
+                        voices[3].wires[*out as usize][lane] = r[3];
+                    }
+                    OpCode::Div { a, b, out } => {
+                        let va = Simd4::from_array([
+                            voices[0].wires[*a as usize][lane],
+                            voices[1].wires[*a as usize][lane],
+                            voices[2].wires[*a as usize][lane],
+                            voices[3].wires[*a as usize][lane],
+                        ]);
+                        let vb = Simd4::from_array([
+                            voices[0].wires[*b as usize][lane],
+                            voices[1].wires[*b as usize][lane],
+                            voices[2].wires[*b as usize][lane],
+                            voices[3].wires[*b as usize][lane],
+                        ]);
+                        let r = va.div(vb).to_array();
+                        voices[0].wires[*out as usize][lane] = r[0];
+                        voices[1].wires[*out as usize][lane] = r[1];
+                        voices[2].wires[*out as usize][lane] = r[2];
+                        voices[3].wires[*out as usize][lane] = r[3];
+                    }
+                    OpCode::FusedMulAdd { a, b, c, out } => {
+                        let va = Simd4::from_array([
+                            voices[0].wires[*a as usize][lane],
+                            voices[1].wires[*a as usize][lane],
+                            voices[2].wires[*a as usize][lane],
+                            voices[3].wires[*a as usize][lane],
+                        ]);
+                        let vb = Simd4::from_array([
+                            voices[0].wires[*b as usize][lane],
+                            voices[1].wires[*b as usize][lane],
+                            voices[2].wires[*b as usize][lane],
+                            voices[3].wires[*b as usize][lane],
+                        ]);
+                        let vc = Simd4::from_array([
+                            voices[0].wires[*c as usize][lane],
+                            voices[1].wires[*c as usize][lane],
+                            voices[2].wires[*c as usize][lane],
+                            voices[3].wires[*c as usize][lane],
+                        ]);
+                        let r = va.mul(vb).add(vc).to_array();
+                        voices[0].wires[*out as usize][lane] = r[0];
+                        voices[1].wires[*out as usize][lane] = r[1];
+                        voices[2].wires[*out as usize][lane] = r[2];
+                        voices[3].wires[*out as usize][lane] = r[3];
+                    }
+                    OpCode::Gt { a, b, out } => {
+                        let va = Simd4::from_array([
+                            voices[0].wires[*a as usize][lane],
+                            voices[1].wires[*a as usize][lane],
+                            voices[2].wires[*a as usize][lane],
+                            voices[3].wires[*a as usize][lane],
+                        ]);
+                        let vb = Simd4::from_array([
+                            voices[0].wires[*b as usize][lane],
+                            voices[1].wires[*b as usize][lane],
+                            voices[2].wires[*b as usize][lane],
+                            voices[3].wires[*b as usize][lane],
+                        ]);
+                        let mask = va.cmp_gt(vb);
+                        voices[0].wires[*out as usize][lane] = if mask & 1 == 1 { 1.0 } else { 0.0 };
+                        voices[1].wires[*out as usize][lane] = if mask & 2 == 2 { 1.0 } else { 0.0 };
+                        voices[2].wires[*out as usize][lane] = if mask & 4 == 4 { 1.0 } else { 0.0 };
+                        voices[3].wires[*out as usize][lane] = if mask & 8 == 8 { 1.0 } else { 0.0 };
+                    }
+                    OpCode::Select { cond, a, b, out } => {
+                        let va = Simd4::from_array([
+                            voices[0].wires[*cond as usize][lane],
+                            voices[1].wires[*cond as usize][lane],
+                            voices[2].wires[*cond as usize][lane],
+                            voices[3].wires[*cond as usize][lane],
+                        ]);
+                        let va_mask = va.cmp_gt(Simd4::from_array([0.0, 0.0, 0.0, 0.0]));
+                        let sa = Simd4::from_array([
+                            voices[0].wires[*a as usize][lane],
+                            voices[1].wires[*a as usize][lane],
+                            voices[2].wires[*a as usize][lane],
+                            voices[3].wires[*a as usize][lane],
+                        ]);
+                        let sb = Simd4::from_array([
+                            voices[0].wires[*b as usize][lane],
+                            voices[1].wires[*b as usize][lane],
+                            voices[2].wires[*b as usize][lane],
+                            voices[3].wires[*b as usize][lane],
+                        ]);
+                        let r = sa.blend(va_mask, sb).to_array();
+                        voices[0].wires[*out as usize][lane] = r[0];
+                        voices[1].wires[*out as usize][lane] = r[1];
+                        voices[2].wires[*out as usize][lane] = r[2];
+                        voices[3].wires[*out as usize][lane] = r[3];
+                    }
+                    OpCode::Floor { input, out } => {
+                        // No SSE floor intrinsic available pre-SSE4.1; scalar per voice.
+                        for voice in voices.iter_mut() {
+                            voice.wires[*out as usize][lane] =
+                                voice.wires[*input as usize][lane].floor();
+                        }
+                    }
+                    OpCode::Tanh { input, out } => {
+                        // No fast SIMD tanh; scalar per voice.
+                        for voice in voices.iter_mut() {
+                            voice.wires[*out as usize][lane] =
+                                voice.wires[*input as usize][lane].tanh();
+                        }
+                    }
+                    // ----- Scalar per-voice ops -----
+                    OpCode::Delay { delay_idx, read_out, write_input } => {
+                        for voice in voices.iter_mut() {
+                            let prev = voice.delays[*delay_idx as usize];
+                            let input_val = if lane == 0 {
+                                prev
+                            } else {
+                                voice.wires[*write_input as usize][lane - 1]
+                            };
+                            voice.wires[*read_out as usize][lane] = input_val;
+                            if lane == len - 1 {
+                                voice.delays[*delay_idx as usize] =
+                                    voice.wires[*write_input as usize][len - 1];
+                            }
+                        }
+                    }
+                    OpCode::TapeRead { tape, addr, out } => {
+                        for voice in voices.iter_mut() {
+                            let buf = &voice.tapes[*tape as usize];
+                            let mask = buf.len() - 1;
+                            let idx =
+                                (voice.wires[*addr as usize][lane] as isize as usize) & mask;
+                            voice.wires[*out as usize][lane] = buf[idx];
+                        }
+                    }
+                    OpCode::TapeWrite { tape, addr, val, out } => {
+                        for voice in voices.iter_mut() {
+                            let buf = &mut voice.tapes[*tape as usize];
+                            let mask = buf.len() - 1;
+                            let idx =
+                                (voice.wires[*addr as usize][lane] as isize as usize) & mask;
+                            let vv = voice.wires[*val as usize][lane] + 1e-24 - 1e-24;
+                            buf[idx] = vv;
+                            voice.wires[*out as usize][lane] = vv;
+                        }
+                    }
+                    OpCode::Oversample { factor, start_op, end_op, in_wire, sub_in_wire, sub_out_wire, out_wire } => {
+                        // Oversample is recursive per-sample; execute per voice.
+                        for voice in voices.iter_mut() {
+                            let x = voice.wires[*in_wire as usize][lane];
+                            for step in 0..*factor {
+                                voice.wires[*sub_in_wire as usize][lane] =
+                                    if step == 0 { x * (*factor as f32) } else { 0.0 };
+                                self.run_block_slice_for_lane(
+                                    *start_op as usize,
+                                    *end_op as usize,
+                                    voice,
+                                    params,
+                                    len,
+                                    lane,
+                                    &mut [0.0],
+                                    &mut [0.0],
+                                );
+                            }
+                            voice.wires[*out_wire as usize][lane] =
+                                voice.wires[*sub_out_wire as usize][lane];
+                        }
+                    }
+                    OpCode::NoteFreq { out } => {
+                        for voice in voices.iter_mut() {
+                            voice.wires[*out as usize][lane] = voice.pitch_hz;
+                        }
+                    }
+                    OpCode::NoteGate { out } => {
+                        for voice in voices.iter_mut() {
+                            voice.wires[*out as usize][lane] = voice.gate;
+                        }
+                    }
+                    OpCode::NoteVel { out } => {
+                        for voice in voices.iter_mut() {
+                            voice.wires[*out as usize][lane] = voice.velocity;
+                        }
+                    }
+                    OpCode::ClapParam { id, out } => {
+                        for voice in voices.iter_mut() {
+                            voice.wires[*out as usize][lane] = params[*id as usize];
+                        }
+                    }
+                    OpCode::Out { left, right } => {
+                        out_l[0][lane] = voices[0].wires[*left as usize][lane];
+                        out_l[1][lane] = voices[1].wires[*left as usize][lane];
+                        out_l[2][lane] = voices[2].wires[*left as usize][lane];
+                        out_l[3][lane] = voices[3].wires[*left as usize][lane];
+                        out_r[0][lane] = voices[0].wires[*right as usize][lane];
+                        out_r[1][lane] = voices[1].wires[*right as usize][lane];
+                        out_r[2][lane] = voices[2].wires[*right as usize][lane];
+                        out_r[3][lane] = voices[3].wires[*right as usize][lane];
+                    }
+                    OpCode::AudioIn { channel, out } => {
+                        for voice in voices.iter_mut() {
+                            voice.wires[*out as usize][lane] =
+                                voice.audio_in[lane][*channel as usize];
+                        }
+                    }
+                }
+            }
         }
     }
 

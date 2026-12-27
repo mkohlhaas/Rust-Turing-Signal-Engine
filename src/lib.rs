@@ -1,6 +1,6 @@
 mod engine;
 
-use engine::{GraphBuilder, GraphContext, Signal, VoiceState, BLOCK};
+use engine::{GraphBuilder, GraphContext, Signal, VoiceState, BLOCK, SIMD_VOICES};
 use nih_plug::prelude::*;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -408,30 +408,70 @@ impl Plugin for TuringSynth {
             let mut sum_l = [0.0; BLOCK];
             let mut sum_r = [0.0; BLOCK];
 
-            for voice in self.voices.iter_mut() {
-                if !voice.active {
-                    continue;
-                }
-                let g = self.graph.as_ref().expect("voice graph not compiled");
-                let mut l = [0.0; BLOCK];
-                let mut r = [0.0; BLOCK];
-                g.tick_block(voice, &param_vals, len, &mut l, &mut r);
-                for i in 0..len {
-                    sum_l[i] += l[i];
-                    sum_r[i] += r[i];
-                }
+            // Process voices in cross-voice SIMD groups of 4 for feedforward
+            // math. Remaining 1-3 voices fall back to the scalar path.
+            let voice_chunks = self.voices.chunks_mut(SIMD_VOICES);
+            for chunk in voice_chunks {
+                if chunk.len() == SIMD_VOICES {
+                    // SIMD path: 4 voices at once
+                    let arr: &mut [VoiceState; SIMD_VOICES] = chunk.try_into().unwrap();
+                    let mut l_out = [[0.0; BLOCK]; SIMD_VOICES];
+                    let mut r_out = [[0.0; BLOCK]; SIMD_VOICES];
+                    let g = self.graph.as_ref().expect("voice graph not compiled");
+                    g.tick_block_simd4(arr, &param_vals, len, &mut l_out, &mut r_out);
 
-                // Auto-sleep silent voices after release tail finishes
-                if voice.gate <= 0.0
-                    && l[len - 1].abs() < 1e-5
-                    && r[len - 1].abs() < 1e-5
-                {
-                    voice.idle_samples += len;
-                    if voice.idle_samples > 2048 {
-                        voice.active = false;
+                    // Sum horizontally and check auto-sleep per voice
+                    for v in 0..SIMD_VOICES {
+                        let voice = &mut arr[v];
+                        if !voice.active {
+                            continue;
+                        }
+                        for i in 0..len {
+                            sum_l[i] += l_out[v][i];
+                            sum_r[i] += r_out[v][i];
+                        }
+
+                        // Auto-sleep silent voices after release tail finishes
+                        if voice.gate <= 0.0
+                            && l_out[v][len - 1].abs() < 1e-5
+                            && r_out[v][len - 1].abs() < 1e-5
+                        {
+                            voice.idle_samples += len;
+                            if voice.idle_samples > 2048 {
+                                voice.active = false;
+                            }
+                        } else {
+                            voice.idle_samples = 0;
+                        }
                     }
                 } else {
-                    voice.idle_samples = 0;
+                    // Scalar path for remaining 1-3 voices
+                    for voice in chunk.iter_mut() {
+                        if !voice.active {
+                            continue;
+                        }
+                        let g = self.graph.as_ref().expect("voice graph not compiled");
+                        let mut l = [0.0; BLOCK];
+                        let mut r = [0.0; BLOCK];
+                        g.tick_block(voice, &param_vals, len, &mut l, &mut r);
+                        for i in 0..len {
+                            sum_l[i] += l[i];
+                            sum_r[i] += r[i];
+                        }
+
+                        // Auto-sleep silent voices after release tail finishes
+                        if voice.gate <= 0.0
+                            && l[len - 1].abs() < 1e-5
+                            && r[len - 1].abs() < 1e-5
+                        {
+                            voice.idle_samples += len;
+                            if voice.idle_samples > 2048 {
+                                voice.active = false;
+                            }
+                        } else {
+                            voice.idle_samples = 0;
+                        }
+                    }
                 }
             }
 
